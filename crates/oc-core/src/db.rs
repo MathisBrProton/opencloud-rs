@@ -3,6 +3,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
 
 use crate::Result;
 
@@ -19,7 +20,7 @@ pub struct SyncedItem {
     pub sync_state: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConflictRecord {
     pub id: i64,
     pub space_id: String,
@@ -261,6 +262,40 @@ impl SyncDb {
             out.push(r?);
         }
         Ok(out)
+    }
+
+    pub fn list_unresolved_conflicts(&self) -> Result<Vec<ConflictRecord>> {
+        let guard = self.conn.lock().expect("db mutex poisoned");
+        let mut stmt = guard.prepare(
+            "SELECT id, space_id, rel_path, conflict_path, reason, created_at, resolved
+             FROM conflicts WHERE resolved = 0 ORDER BY id DESC LIMIT 50",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let resolved_int: i64 = row.get(6)?;
+            Ok(ConflictRecord {
+                id: row.get(0)?,
+                space_id: row.get(1)?,
+                rel_path: row.get(2)?,
+                conflict_path: row.get(3)?,
+                reason: row.get(4)?,
+                created_at: row.get(5)?,
+                resolved: resolved_int != 0,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn resolve_conflict(&self, id: i64) -> Result<()> {
+        let guard = self.conn.lock().expect("db mutex poisoned");
+        guard.execute(
+            "UPDATE conflicts SET resolved = 1 WHERE id = ?1",
+            params![id],
+        )?;
+        Ok(())
     }
 }
 

@@ -1,16 +1,14 @@
-mod ipc;
-mod tray;
-
-use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use oc_core::backend::SyncBackend;
 use oc_core::config::{AccountConfig, AppConfig, SpaceSyncConfig, SyncMode};
 use oc_core::db::SyncDb;
-use oc_core::engine::SyncEngine;
+use oc_core::ipc_types::{IpcRequest, IpcResponse};
+use oc_core::win_integration::{copy_to_clipboard, set_autostart, set_context_menu};
+use oc_daemon::ipc::{run_ipc_server, send_ipc};
+use oc_daemon::runtime::{spawn_ui_window, DaemonRuntime};
+use oc_daemon::tray;
 use oc_protocol::auth::{
     discover_oidc, discover_webfinger, login_interactive, save_tokens_to_keyring, TokenManager,
 };
@@ -19,7 +17,7 @@ use oc_protocol::capabilities::fetch_capabilities;
 use oc_protocol::graph::{create_public_link, list_spaces};
 use oc_protocol::normalize_server_url;
 use oc_protocol::sse::OPENCLOUD_SSE_PATH;
-use oc_vfs_win::{register_sync_root, unregister_sync_root, VfsSyncBackend};
+use oc_vfs_win::{register_sync_root, unregister_sync_root};
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
 
@@ -33,13 +31,9 @@ struct Cli {
 #[derive(Subcommand)]
 enum Commands {
     /// Inspect an OpenCloud server (WebFinger, OIDC, Capabilities, SSE route)
-    Probe {
-        server_url: String,
-    },
+    Probe { server_url: String },
     /// Authenticate interactively via OIDC PKCE and store tokens in OS keyring
-    Login {
-        server_url: String,
-    },
+    Login { server_url: String },
     /// List available OpenCloud Spaces for the authenticated account
     Spaces,
     /// Configure a Space to synchronize locally or via Windows CFAPI VFS
@@ -58,17 +52,47 @@ enum Commands {
     },
     /// Run background daemon with native system tray icon and local IPC
     Daemon,
+    /// Open the native desktop GUI window
+    Ui,
     /// Query status of a running opencloud-rs daemon
     Status,
+    /// Pause background synchronization
+    Pause,
+    /// Resume background synchronization
+    Resume,
     /// Create and print a public share link for a synced local file
     Share {
         file: PathBuf,
+        #[arg(long)]
+        copy: bool,
+    },
+    /// Enable or disable automatic startup with Windows
+    Autostart {
+        #[command(subcommand)]
+        action: ToggleAction,
+    },
+    /// Install or remove the Windows Explorer right-click share menu
+    ContextMenu {
+        #[command(subcommand)]
+        action: InstallAction,
     },
     /// Manage Windows Cloud Filter API (VFS) sync root registration
     Vfs {
         #[command(subcommand)]
         action: VfsCommand,
     },
+}
+
+#[derive(Subcommand)]
+enum ToggleAction {
+    Enable,
+    Disable,
+}
+
+#[derive(Subcommand)]
+enum InstallAction {
+    Install,
+    Uninstall,
 }
 
 #[derive(Subcommand)]
@@ -105,8 +129,16 @@ async fn main() -> Result<()> {
         } => cmd_add_space(&space_id, path, &mode).await,
         Commands::Sync { once } => cmd_sync(once).await,
         Commands::Daemon => cmd_daemon().await,
+        Commands::Ui => {
+            spawn_ui_window();
+            Ok(())
+        }
         Commands::Status => cmd_status().await,
-        Commands::Share { file } => cmd_share(file).await,
+        Commands::Pause => cmd_set_paused(true).await,
+        Commands::Resume => cmd_set_paused(false).await,
+        Commands::Share { file, copy } => cmd_share(file, copy).await,
+        Commands::Autostart { action } => cmd_autostart(action),
+        Commands::ContextMenu { action } => cmd_context_menu(action),
         Commands::Vfs { action } => cmd_vfs(action),
     }
 }
@@ -158,6 +190,7 @@ async fn cmd_login(server_url: &str) -> Result<()> {
     });
     cfg.save_atomic(&cfg_path)?;
 
+    let _ = send_ipc(cfg.ipc_port, &IpcRequest::ReloadConfig).await;
     println!("Logged in to {base} and saved OIDC tokens to OS keyring.");
     println!("Config written to {}", cfg_path.display());
     Ok(())
@@ -215,29 +248,13 @@ async fn cmd_add_space(space_id: &str, path: PathBuf, mode_str: &str) -> Result<
         paused: false,
     });
     cfg.save_atomic(&cfg_path)?;
+    let _ = send_ipc(cfg.ipc_port, &IpcRequest::ReloadConfig).await;
     println!(
         "Added space '{}' -> {} (mode={mode_str})",
         space.name,
         path.display()
     );
     Ok(())
-}
-
-fn build_engine(
-    http: reqwest::Client,
-    cfg: AppConfig,
-    db: SyncDb,
-    tokens: TokenManager,
-) -> SyncEngine {
-    let mut engine = SyncEngine::new(http, cfg.clone(), db, tokens);
-    for sp in &cfg.spaces {
-        if sp.mode == SyncMode::Vfs {
-            let backend: Arc<dyn SyncBackend> =
-                Arc::new(VfsSyncBackend::new(&sp.space_id, engine.echo.clone()));
-            engine.set_space_backend(&sp.space_id, backend);
-        }
-    }
-    engine
 }
 
 async fn cmd_sync(once: bool) -> Result<()> {
@@ -249,7 +266,18 @@ async fn cmd_sync(once: bool) -> Result<()> {
     let http = build_http_client()?;
     let tokens = TokenManager::from_keyring(http.clone(), &account.server_url)?;
     let db = SyncDb::open(&AppConfig::default_db_path())?;
-    let engine = build_engine(http, cfg, db, tokens);
+    let mut engine = oc_core::engine::SyncEngine::new(http, cfg.clone(), db, tokens);
+    for sp in &cfg.spaces {
+        if sp.mode == SyncMode::Vfs {
+            engine.set_space_backend(
+                &sp.space_id,
+                std::sync::Arc::new(oc_vfs_win::VfsSyncBackend::new(
+                    &sp.space_id,
+                    engine.echo.clone(),
+                )),
+            );
+        }
+    }
 
     if once {
         let stats = engine.sync_all_once(false).await?;
@@ -274,78 +302,37 @@ async fn cmd_sync(once: bool) -> Result<()> {
 
 async fn cmd_daemon() -> Result<()> {
     let cfg = AppConfig::load_or_default(&AppConfig::default_config_path())?;
-    let account = cfg
-        .account
-        .as_ref()
-        .context("no account configured; run `opencloud-rs login <url>` first")?;
-    let http = build_http_client()?;
-    let tokens = TokenManager::from_keyring(http.clone(), &account.server_url)?;
     let db = SyncDb::open(&AppConfig::default_db_path())?;
+    let runtime = DaemonRuntime::new(cfg.clone(), db)?;
+    runtime.start_or_reload_engine().await?;
 
-    let vfs_roots: Vec<(PathBuf, String, String)> = cfg
-        .spaces
-        .iter()
-        .filter(|s| s.mode == SyncMode::Vfs && !s.paused)
-        .map(|s| (s.local_path.clone(), s.space_id.clone(), s.dav_url.clone()))
-        .collect();
-
+    let ipc_rt = runtime.clone();
     let ipc_port = cfg.ipc_port;
-    let default_folder = cfg.spaces.first().map(|s| s.local_path.clone());
-    let engine = Arc::new(build_engine(http.clone(), cfg, db, tokens.clone()));
-
-    // Connect CFAPI hydration sessions for any VFS-enabled spaces.
-    #[cfg(windows)]
-    let mut _vfs_sessions = Vec::new();
-    #[cfg(windows)]
-    {
-        let mut space_dav_urls = HashMap::new();
-        for (_, sid, dav) in &vfs_roots {
-            space_dav_urls.insert(sid.clone(), dav.clone());
-        }
-        let handle = tokio::runtime::Handle::current();
-        for (root, _, _) in &vfs_roots {
-            let sess = oc_vfs_win::CfapiSession::connect(
-                root,
-                handle.clone(),
-                http.clone(),
-                tokens.clone(),
-                space_dav_urls.clone(),
-            )?;
-            _vfs_sessions.push(sess);
-        }
-    }
-    #[cfg(not(windows))]
-    let _ = vfs_roots;
-
-    let status_rx = engine.subscribe_status();
-    let ipc_engine = engine.clone();
     tokio::spawn(async move {
-        ipc::run_ipc_server(ipc_port, ipc_engine, status_rx).await;
+        run_ipc_server(ipc_port, ipc_rt).await;
     });
 
-    let cancel = CancellationToken::new();
-    let tray_cancel = cancel.clone();
-    tray::spawn_tray_thread(engine.clone(), default_folder, move || {
-        tray_cancel.cancel();
-    });
+    tray::spawn_tray_thread(runtime.clone());
 
-    let sig_cancel = cancel.clone();
+    let sig_cancel = runtime.app_cancel.clone();
     tokio::spawn(async move {
         let _ = tokio::signal::ctrl_c().await;
         sig_cancel.cancel();
     });
 
-    engine.run_forever(cancel).await?;
+    runtime.app_cancel.cancelled().await;
+    runtime.stop_engine().await;
     Ok(())
 }
 
 async fn cmd_status() -> Result<()> {
     let cfg = AppConfig::load_or_default(&AppConfig::default_config_path())?;
-    let report = ipc::query_status(cfg.ipc_port)
+    let report = oc_daemon::ipc::query_status(cfg.ipc_port)
         .await
         .context("could not connect to running opencloud-rs daemon")?;
     println!("opencloud-rs daemon (PID {})", report.pid);
     println!("  RAM (RSS)       : {:.2} MB", report.rss_mb);
+    println!("  Logged in       : {}", report.logged_in);
     println!("  State           : {:?}", report.snapshot.state);
     println!("  SSE real-time   : {}", report.snapshot.sse_connected);
     println!("  Active transfers: {}", report.snapshot.active_transfers);
@@ -358,7 +345,19 @@ async fn cmd_status() -> Result<()> {
     Ok(())
 }
 
-async fn cmd_share(file: PathBuf) -> Result<()> {
+async fn cmd_set_paused(paused: bool) -> Result<()> {
+    let cfg = AppConfig::load_or_default(&AppConfig::default_config_path())?;
+    match send_ipc(cfg.ipc_port, &IpcRequest::SetPaused { paused }).await? {
+        IpcResponse::Ok => {
+            println!("{}", if paused { "Paused" } else { "Resumed" });
+            Ok(())
+        }
+        IpcResponse::Error { message } => anyhow::bail!(message),
+        _ => anyhow::bail!("unexpected IPC response"),
+    }
+}
+
+async fn cmd_share(file: PathBuf, copy: bool) -> Result<()> {
     let cfg = AppConfig::load_or_default(&AppConfig::default_config_path())?;
     let account = cfg
         .account
@@ -379,8 +378,45 @@ async fn cmd_share(file: PathBuf) -> Result<()> {
     let http = build_http_client()?;
     let tokens = TokenManager::from_keyring(http.clone(), &account.server_url)?;
     let tok = tokens.access_token().await?;
-    let link = create_public_link(&http, &account.server_url, &tok, &space.space_id, &rel_path).await?;
+    let link =
+        create_public_link(&http, &account.server_url, &tok, &space.space_id, &rel_path).await?;
+    if copy {
+        copy_to_clipboard(&link)?;
+    }
     println!("{link}");
+    Ok(())
+}
+
+fn cmd_autostart(action: ToggleAction) -> Result<()> {
+    let cur = std::env::current_exe()?;
+    let app_name = if cfg!(windows) {
+        "opencloud-rs-app.exe"
+    } else {
+        "opencloud-rs-app"
+    };
+    let app_exe = cur
+        .parent()
+        .map(|p| p.join(app_name))
+        .filter(|p| p.exists())
+        .unwrap_or(cur);
+    let enabled = matches!(action, ToggleAction::Enable);
+    set_autostart(enabled, &app_exe)?;
+    println!(
+        "Autostart {} ({})",
+        if enabled { "enabled" } else { "disabled" },
+        app_exe.display()
+    );
+    Ok(())
+}
+
+fn cmd_context_menu(action: InstallAction) -> Result<()> {
+    let cli_exe = std::env::current_exe()?;
+    let enabled = matches!(action, InstallAction::Install);
+    set_context_menu(enabled, &cli_exe)?;
+    println!(
+        "Explorer context menu {}",
+        if enabled { "installed" } else { "removed" }
+    );
     Ok(())
 }
 

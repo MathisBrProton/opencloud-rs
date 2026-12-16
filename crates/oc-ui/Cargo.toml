@@ -1,0 +1,22 @@
+[package]
+name = "oc-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "opencloud-rs-ui"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+dirs.workspace = true
+eframe.workspace = true
+oc-core = { path = "../oc-core" }
+oc-protocol = { path = "../oc-protocol" }
+oc-vfs-win = { path = "../oc-vfs-win" }
+rfd.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true

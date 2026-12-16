@@ -1,31 +1,14 @@
 use std::sync::Arc;
 
-use oc_core::engine::{EngineSnapshot, SyncEngine};
-use serde::{Deserialize, Serialize};
+use oc_core::engine::EngineSnapshot;
+use oc_core::ipc_types::{DaemonStatusReport, IpcRequest, IpcResponse};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DaemonStatusReport {
-    pub pid: u32,
-    pub rss_mb: f64,
-    pub snapshot: EngineSnapshot,
-}
+use crate::runtime::DaemonRuntime;
 
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(tag = "cmd", rename_all = "snake_case")]
-pub enum IpcRequest {
-    Status,
-    SyncNow,
-}
-
-/// Starts a lightweight localhost-only JSON-lines IPC server for `opencloud-rs status`.
-pub async fn run_ipc_server(
-    port: u16,
-    engine: Arc<SyncEngine>,
-    status_rx: watch::Receiver<EngineSnapshot>,
-) {
+/// Starts a lightweight localhost-only JSON-lines IPC server for `opencloud-rs` CLI and `opencloud-rs-ui`.
+pub async fn run_ipc_server(port: u16, runtime: Arc<DaemonRuntime>) {
     let addr = format!("127.0.0.1:{port}");
     let listener = match TcpListener::bind(&addr).await {
         Ok(l) => l,
@@ -37,51 +20,134 @@ pub async fn run_ipc_server(
     tracing::debug!("IPC listening on {addr}");
 
     loop {
-        let Ok((mut stream, _)) = listener.accept().await else {
-            continue;
-        };
-        let eng = engine.clone();
-        let rx = status_rx.clone();
-        tokio::spawn(async move {
-            let (reader, mut writer) = stream.split();
-            let mut line = String::new();
-            let mut buf_reader = BufReader::new(reader);
-            if buf_reader.read_line(&mut line).await.is_ok() {
-                if let Ok(req) = serde_json::from_str::<IpcRequest>(line.trim()) {
-                    match req {
-                        IpcRequest::Status => {
-                            let report = DaemonStatusReport {
-                                pid: std::process::id(),
-                                rss_mb: current_process_rss_mb(),
-                                snapshot: rx.borrow().clone(),
-                            };
-                            if let Ok(json) = serde_json::to_string(&report) {
-                                let _ = writer.write_all(json.as_bytes()).await;
-                                let _ = writer.write_all(b"\n").await;
-                            }
-                        }
-                        IpcRequest::SyncNow => {
-                            eng.trigger_sync();
-                            let _ = writer.write_all(b"{\"ok\":true}\n").await;
+        tokio::select! {
+            _ = runtime.app_cancel.cancelled() => return,
+            accept_res = listener.accept() => {
+                let Ok((mut stream, _)) = accept_res else {
+                    continue;
+                };
+                let rt = runtime.clone();
+                tokio::spawn(async move {
+                    let (reader, mut writer) = stream.split();
+                    let mut line = String::new();
+                    let mut buf_reader = BufReader::new(reader);
+                    if buf_reader.read_line(&mut line).await.is_ok() {
+                        let resp = match serde_json::from_str::<IpcRequest>(line.trim()) {
+                            Ok(req) => handle_request(&rt, req).await,
+                            Err(err) => IpcResponse::Error {
+                                message: format!("invalid request: {err}"),
+                            },
+                        };
+                        if let Ok(json) = serde_json::to_string(&resp) {
+                            let _ = writer.write_all(json.as_bytes()).await;
+                            let _ = writer.write_all(b"\n").await;
                         }
                     }
-                }
+                });
             }
-        });
+        }
     }
 }
 
-pub async fn query_status(port: u16) -> anyhow::Result<DaemonStatusReport> {
+async fn handle_request(rt: &Arc<DaemonRuntime>, req: IpcRequest) -> IpcResponse {
+    match req {
+        IpcRequest::Ping => IpcResponse::Pong,
+        IpcRequest::Status => {
+            let cfg = rt.config.read().await.clone();
+            let eng_opt = rt.engine.read().await.clone();
+            let (snapshot, paused, recent_activity) = if let Some(eng) = eng_opt {
+                (
+                    rt.status_rx.borrow().clone(),
+                    eng.is_paused(),
+                    eng.activity.recent(60),
+                )
+            } else {
+                (EngineSnapshot::default(), false, Vec::new())
+            };
+            let conflicts = rt.db.list_unresolved_conflicts().unwrap_or_default();
+            let report = DaemonStatusReport {
+                pid: std::process::id(),
+                rss_mb: current_process_rss_mb(),
+                logged_in: cfg.account.is_some(),
+                server_url: cfg.account.as_ref().map(|a| a.server_url.clone()),
+                paused,
+                snapshot,
+                spaces: cfg.spaces,
+                recent_activity,
+                conflicts,
+                performance: cfg.performance,
+            };
+            IpcResponse::Status(Box::new(report))
+        }
+        IpcRequest::SyncNow => {
+            if let Some(eng) = rt.engine.read().await.as_ref() {
+                eng.trigger_sync();
+            }
+            IpcResponse::Ok
+        }
+        IpcRequest::SetPaused { paused } => {
+            if let Some(eng) = rt.engine.read().await.as_ref() {
+                eng.set_paused(paused);
+            }
+            IpcResponse::Ok
+        }
+        IpcRequest::ResolveConflict { id } => match rt.db.resolve_conflict(id) {
+            Ok(()) => IpcResponse::Ok,
+            Err(e) => IpcResponse::Error {
+                message: e.to_string(),
+            },
+        },
+        IpcRequest::CreateShare { local_path } => {
+            match rt.create_share_for_path(&local_path).await {
+                Ok(url) => IpcResponse::ShareLink { url },
+                Err(e) => IpcResponse::Error {
+                    message: e.to_string(),
+                },
+            }
+        }
+        IpcRequest::ReloadConfig => match rt.start_or_reload_engine().await {
+            Ok(()) => IpcResponse::Ok,
+            Err(e) => IpcResponse::Error {
+                message: e.to_string(),
+            },
+        },
+        IpcRequest::Quit => {
+            rt.app_cancel.cancel();
+            IpcResponse::Ok
+        }
+    }
+}
+
+pub async fn send_ipc(port: u16, req: &IpcRequest) -> anyhow::Result<IpcResponse> {
     let mut stream = TcpStream::connect(format!("127.0.0.1:{port}")).await?;
-    let req = serde_json::to_string(&IpcRequest::Status)?;
-    stream.write_all(req.as_bytes()).await?;
+    let json = serde_json::to_string(req)?;
+    stream.write_all(json.as_bytes()).await?;
     stream.write_all(b"\n").await?;
 
     let mut reader = BufReader::new(stream);
-    let mut resp = String::new();
-    reader.read_line(&mut resp).await?;
-    let report: DaemonStatusReport = serde_json::from_str(resp.trim())?;
-    Ok(report)
+    let mut resp_line = String::new();
+    reader.read_line(&mut resp_line).await?;
+    let resp: IpcResponse = serde_json::from_str(resp_line.trim())?;
+    Ok(resp)
+}
+
+pub async fn ping_daemon(port: u16) -> bool {
+    matches!(
+        tokio::time::timeout(
+            tokio::time::Duration::from_millis(400),
+            send_ipc(port, &IpcRequest::Ping),
+        )
+        .await,
+        Ok(Ok(IpcResponse::Pong))
+    )
+}
+
+pub async fn query_status(port: u16) -> anyhow::Result<DaemonStatusReport> {
+    match send_ipc(port, &IpcRequest::Status).await? {
+        IpcResponse::Status(report) => Ok(*report),
+        IpcResponse::Error { message } => anyhow::bail!(message),
+        _ => anyhow::bail!("unexpected IPC response"),
+    }
 }
 
 pub fn current_process_rss_mb() -> f64 {
@@ -97,9 +163,7 @@ pub fn current_process_rss_mb() -> f64 {
             ..Default::default()
         };
         // SAFETY: `pmc` is initialized with its exact struct size and `GetCurrentProcess()` returns a valid pseudo-handle.
-        let ok = unsafe {
-            GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb).is_ok()
-        };
+        let ok = unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb).is_ok() };
         if ok {
             return pmc.WorkingSetSize as f64 / (1024.0 * 1024.0);
         }
@@ -107,7 +171,11 @@ pub fn current_process_rss_mb() -> f64 {
     #[cfg(target_os = "linux")]
     {
         if let Ok(statm) = std::fs::read_to_string("/proc/self/statm") {
-            if let Some(pages) = statm.split_whitespace().nth(1).and_then(|s| s.parse::<u64>().ok()) {
+            if let Some(pages) = statm
+                .split_whitespace()
+                .nth(1)
+                .and_then(|s| s.parse::<u64>().ok())
+            {
                 return (pages * 4096) as f64 / (1024.0 * 1024.0);
             }
         }

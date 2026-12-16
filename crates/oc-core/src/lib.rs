@@ -1,11 +1,14 @@
+pub mod activity;
 pub mod backend;
 pub mod config;
 pub mod conflict;
 pub mod db;
 pub mod engine;
 pub mod ignore;
+pub mod ipc_types;
 pub mod planner;
 pub mod watcher;
+pub mod win_integration;
 
 use thiserror::Error;
 

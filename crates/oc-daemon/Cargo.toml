@@ -8,6 +8,10 @@ license.workspace = true
 name = "opencloud-rs"
 path = "src/main.rs"
 
+[[bin]]
+name = "opencloud-rs-app"
+path = "src/bin/opencloud_rs_app.rs"
+
 [dependencies]
 anyhow.workspace = true
 chrono.workspace = true

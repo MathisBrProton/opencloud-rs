@@ -1,0 +1,217 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use anyhow::{Context, Result};
+use oc_core::backend::SyncBackend;
+use oc_core::config::{AppConfig, SpaceSyncConfig, SyncMode};
+use oc_core::db::SyncDb;
+use oc_core::engine::{EngineSnapshot, SyncEngine};
+use oc_protocol::auth::TokenManager;
+use oc_protocol::build_http_client;
+use oc_protocol::graph::create_public_link;
+use oc_vfs_win::VfsSyncBackend;
+use tokio::sync::{watch, RwLock};
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+
+/// Manages the lifecycle of the background `SyncEngine` + VFS sessions, supporting
+/// unauthenticated startup and hot-reloading when config or login changes.
+pub struct DaemonRuntime {
+    pub http: reqwest::Client,
+    pub config: RwLock<AppConfig>,
+    pub db: SyncDb,
+    pub engine: RwLock<Option<Arc<SyncEngine>>>,
+    engine_cancel: RwLock<Option<CancellationToken>>,
+    engine_task: RwLock<Option<JoinHandle<()>>>,
+    #[cfg(windows)]
+    vfs_sessions: std::sync::Mutex<Vec<oc_vfs_win::CfapiSession>>,
+    pub app_cancel: CancellationToken,
+    pub status_tx: watch::Sender<EngineSnapshot>,
+    pub status_rx: watch::Receiver<EngineSnapshot>,
+}
+
+impl DaemonRuntime {
+    pub fn new(cfg: AppConfig, db: SyncDb) -> Result<Arc<Self>> {
+        let http = build_http_client()?;
+        let (status_tx, status_rx) = watch::channel(EngineSnapshot::default());
+        Ok(Arc::new(Self {
+            http,
+            config: RwLock::new(cfg),
+            db,
+            engine: RwLock::new(None),
+            engine_cancel: RwLock::new(None),
+            engine_task: RwLock::new(None),
+            #[cfg(windows)]
+            vfs_sessions: std::sync::Mutex::new(Vec::new()),
+            app_cancel: CancellationToken::new(),
+            status_tx,
+            status_rx,
+        }))
+    }
+
+    pub async fn start_or_reload_engine(self: &Arc<Self>) -> Result<()> {
+        self.stop_engine().await;
+
+        let cfg_path = AppConfig::default_config_path();
+        let cfg = AppConfig::load_or_default(&cfg_path)?;
+        *self.config.write().await = cfg.clone();
+
+        let Some(account) = &cfg.account else {
+            let _ = self.status_tx.send(EngineSnapshot::default());
+            return Ok(());
+        };
+
+        let tokens = match TokenManager::from_keyring(self.http.clone(), &account.server_url) {
+            Ok(t) => t,
+            Err(err) => {
+                tracing::warn!("no valid keyring token for {}: {err}", account.server_url);
+                let _ = self.status_tx.send(EngineSnapshot {
+                    last_error: Some("Non connecté (token absent)".into()),
+                    ..Default::default()
+                });
+                return Ok(());
+            }
+        };
+
+        let mut engine = SyncEngine::new(
+            self.http.clone(),
+            cfg.clone(),
+            self.db.clone(),
+            tokens.clone(),
+        );
+
+        let vfs_roots: Vec<(PathBuf, String, String)> = cfg
+            .spaces
+            .iter()
+            .filter(|s| s.mode == SyncMode::Vfs && !s.paused)
+            .map(|s| (s.local_path.clone(), s.space_id.clone(), s.dav_url.clone()))
+            .collect();
+
+        for sp in &cfg.spaces {
+            if sp.mode == SyncMode::Vfs {
+                let backend: Arc<dyn SyncBackend> =
+                    Arc::new(VfsSyncBackend::new(&sp.space_id, engine.echo.clone()));
+                engine.set_space_backend(&sp.space_id, backend);
+            }
+        }
+
+        #[cfg(windows)]
+        {
+            let mut sessions = Vec::new();
+            let mut space_dav_urls = HashMap::new();
+            for (_, sid, dav) in &vfs_roots {
+                space_dav_urls.insert(sid.clone(), dav.clone());
+            }
+            let handle = tokio::runtime::Handle::current();
+            for (root, _, _) in &vfs_roots {
+                match oc_vfs_win::CfapiSession::connect(
+                    root,
+                    handle.clone(),
+                    self.http.clone(),
+                    tokens.clone(),
+                    space_dav_urls.clone(),
+                ) {
+                    Ok(sess) => sessions.push(sess),
+                    Err(err) => tracing::warn!("VFS connect failed for {}: {err}", root.display()),
+                }
+            }
+            *self.vfs_sessions.lock().unwrap() = sessions;
+        }
+        #[cfg(not(windows))]
+        let _ = vfs_roots;
+
+        let engine = Arc::new(engine);
+        let mut eng_rx = engine.subscribe_status();
+        let status_tx = self.status_tx.clone();
+        let cancel = self.app_cancel.child_token();
+        let cancel_fwd = cancel.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = cancel_fwd.cancelled() => break,
+                    res = eng_rx.changed() => {
+                        if res.is_err() { break; }
+                        let _ = status_tx.send(eng_rx.borrow().clone());
+                    }
+                }
+            }
+        });
+
+        let eng_run = engine.clone();
+        let cancel_run = cancel.clone();
+        let task = tokio::spawn(async move {
+            if let Err(err) = eng_run.run_forever(cancel_run).await {
+                tracing::error!("sync engine exited with error: {err}");
+            }
+        });
+
+        *self.engine.write().await = Some(engine);
+        *self.engine_cancel.write().await = Some(cancel);
+        *self.engine_task.write().await = Some(task);
+        Ok(())
+    }
+
+    pub async fn stop_engine(&self) {
+        if let Some(c) = self.engine_cancel.write().await.take() {
+            c.cancel();
+        }
+        if let Some(t) = self.engine_task.write().await.take() {
+            let _ = t.await;
+        }
+        *self.engine.write().await = None;
+        #[cfg(windows)]
+        {
+            self.vfs_sessions.lock().unwrap().clear();
+        }
+    }
+
+    pub async fn create_share_for_path(&self, local_path: &str) -> Result<String> {
+        let cfg = self.config.read().await.clone();
+        let account = cfg
+            .account
+            .as_ref()
+            .context("aucun compte configuré")?;
+        let abs_file = std::fs::canonicalize(local_path)?;
+        let (space, rel_path) = cfg
+            .spaces
+            .iter()
+            .find_map(|sp: &SpaceSyncConfig| {
+                let abs_root = std::fs::canonicalize(&sp.local_path).ok()?;
+                let rel = abs_file.strip_prefix(abs_root).ok()?;
+                Some((sp.clone(), rel.to_string_lossy().replace('\\', "/")))
+            })
+            .context("ce fichier ne se trouve pas dans un Space synchronisé")?;
+
+        let tokens = TokenManager::from_keyring(self.http.clone(), &account.server_url)?;
+        let tok = tokens.access_token().await?;
+        let url = create_public_link(
+            &self.http,
+            &account.server_url,
+            &tok,
+            &space.space_id,
+            &rel_path,
+        )
+        .await?;
+        let _ = oc_core::win_integration::copy_to_clipboard(&url);
+        Ok(url)
+    }
+}
+
+/// Spawns `opencloud-rs-ui.exe` located alongside the current executable.
+pub fn spawn_ui_window() {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let ui_name = if cfg!(windows) {
+        "opencloud-rs-ui.exe"
+    } else {
+        "opencloud-rs-ui"
+    };
+    let ui_path = exe.parent().map(|p| p.join(ui_name)).unwrap_or_else(|| PathBuf::from(ui_name));
+    if ui_path.exists() {
+        let _ = std::process::Command::new(ui_path).spawn();
+    } else {
+        tracing::warn!("UI binary not found at {}", ui_path.display());
+    }
+}

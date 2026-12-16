@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -9,6 +10,8 @@ use oc_protocol::webdav::{delete, mkcol, propfind, sha1_file, upload_put, DavIte
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, watch, Notify, Semaphore};
 use tokio_util::sync::CancellationToken;
+
+use crate::activity::{ActivityKind, ActivityLog};
 
 use crate::backend::{LocalSyncBackend, SyncBackend};
 use crate::config::{AppConfig, SpaceSyncConfig};
@@ -67,6 +70,8 @@ pub struct SyncEngine {
     pub tokens: TokenManager,
     pub echo: EchoSuppressor,
     pub backends: HashMap<String, Arc<dyn SyncBackend>>,
+    pub activity: ActivityLog,
+    paused: Arc<AtomicBool>,
     snapshot_tx: watch::Sender<EngineSnapshot>,
     snapshot_rx: watch::Receiver<EngineSnapshot>,
     manual_trigger: Arc<Notify>,
@@ -88,9 +93,40 @@ impl SyncEngine {
             tokens,
             echo,
             backends,
+            activity: ActivityLog::default(),
+            paused: Arc::new(AtomicBool::new(false)),
             snapshot_tx,
             snapshot_rx,
             manual_trigger: Arc::new(Notify::new()),
+        }
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Relaxed)
+    }
+
+    pub fn set_paused(&self, paused: bool) {
+        self.paused.store(paused, Ordering::Relaxed);
+        self.update_snapshot(|s| {
+            s.state = if paused {
+                EngineState::Paused
+            } else {
+                EngineState::Idle
+            };
+        });
+        self.activity.push(
+            ActivityKind::Info,
+            "Système",
+            "",
+            0,
+            if paused {
+                "Synchronisation mise en pause"
+            } else {
+                "Synchronisation reprise"
+            },
+        );
+        if !paused {
+            self.trigger_sync();
         }
     }
 
@@ -108,6 +144,9 @@ impl SyncEngine {
 
     /// Runs a single synchronization pass across all active spaces.
     pub async fn sync_all_once(&self, force_full: bool) -> Result<Vec<SpaceSyncStats>> {
+        if self.is_paused() {
+            return Ok(Vec::new());
+        }
         self.update_snapshot(|s| s.state = EngineState::Syncing);
         let t0 = Instant::now();
         let mut all_stats = Vec::new();
@@ -121,6 +160,13 @@ impl SyncEngine {
                 Err(err) => {
                     tracing::error!("sync failed for space '{}': {err}", sp.name);
                     let msg = err.to_string();
+                    self.activity.push(
+                        ActivityKind::Error,
+                        &sp.name,
+                        "",
+                        0,
+                        msg.clone(),
+                    );
                     self.update_snapshot(|s| {
                         s.state = EngineState::Error;
                         s.last_error = Some(msg.clone());
@@ -310,10 +356,22 @@ impl SyncEngine {
             let db = self.db.clone();
             let echo = self.echo.clone();
             let tokens = self.tokens.clone();
+            let activity = self.activity.clone();
             let tus_thresh = self.config.performance.tus_threshold_bytes;
             handles.push(tokio::spawn(async move {
                 let _permit = permit;
-                execute_action_detached(&http, &db, &echo, &tokens, &sp, &bk, tus_thresh, a).await
+                execute_action_detached(
+                    &http,
+                    &db,
+                    &echo,
+                    &tokens,
+                    &activity,
+                    &sp,
+                    &bk,
+                    tus_thresh,
+                    a,
+                )
+                .await
             }));
         }
         for h in handles {
@@ -339,6 +397,7 @@ impl SyncEngine {
             &self.db,
             &self.echo,
             &self.tokens,
+            &self.activity,
             space,
             backend,
             self.config.performance.tus_threshold_bytes,
@@ -496,9 +555,11 @@ impl SyncEngine {
                     }
                 }
                 Some((space_id, batch)) = local_rx.recv() => {
-                    if let Some(sp) = self.config.spaces.iter().find(|s| s.space_id == space_id) {
-                        if let Err(err) = self.handle_local_events(sp, batch).await {
-                            tracing::warn!("local event sync error: {err}");
+                    if !self.is_paused() {
+                        if let Some(sp) = self.config.spaces.iter().find(|s| s.space_id == space_id) {
+                            if let Err(err) = self.handle_local_events(sp, batch).await {
+                                tracing::warn!("local event sync error: {err}");
+                            }
                         }
                     }
                 }
@@ -525,6 +586,7 @@ async fn execute_action_detached(
     db: &SyncDb,
     echo: &EchoSuppressor,
     tokens: &TokenManager,
+    activity: &ActivityLog,
     space: &SpaceSyncConfig,
     backend: &Arc<dyn SyncBackend>,
     tus_threshold_bytes: u64,
@@ -572,6 +634,8 @@ async fn execute_action_detached(
             let (sha1, mtime) = backend
                 .download_item(http, &token, &space.dav_url, &space.local_path, &item)
                 .await?;
+            let rel = item.rel_path.clone();
+            let sz = item.size;
             db.upsert_item(&SyncedItem {
                 space_id: space.space_id.clone(),
                 rel_path: item.rel_path,
@@ -583,6 +647,17 @@ async fn execute_action_detached(
                 local_sha1: sha1,
                 sync_state: "synced".into(),
             })?;
+            activity.push(
+                ActivityKind::Download,
+                &space.name,
+                rel,
+                sz,
+                if backend.is_vfs() {
+                    "Placeholder VFS"
+                } else {
+                    "Téléchargé"
+                },
+            );
         }
         SyncAction::UploadFile {
             rel_path,
@@ -656,6 +731,7 @@ async fn execute_action_detached(
                             })
                             .unwrap_or_default(),
                     };
+                    let rel_copy = rel_path.clone();
                     db.upsert_item(&SyncedItem {
                         space_id: space.space_id.clone(),
                         rel_path,
@@ -667,6 +743,13 @@ async fn execute_action_detached(
                         local_sha1: Some(sha1),
                         sync_state: "synced".into(),
                     })?;
+                    activity.push(
+                        ActivityKind::Upload,
+                        &space.name,
+                        rel_copy,
+                        size,
+                        "Envoyé",
+                    );
                 }
                 Err(oc_protocol::ProtocolError::PreconditionFailed { .. }) => {
                     // Remote changed concurrently! Preserve local conflict copy and download remote.
@@ -709,12 +792,27 @@ async fn execute_action_detached(
         SyncAction::DeleteLocal { rel_path } => {
             backend.delete_local(&space.local_path, &rel_path).await?;
             db.delete_subtree(&space.space_id, &rel_path)?;
+            activity.push(
+                ActivityKind::Delete,
+                &space.name,
+                rel_path,
+                0,
+                "Supprimé en local",
+            );
         }
         SyncAction::DeleteRemote { rel_path } => {
             delete(http, &token, &space.dav_url, &rel_path).await?;
             db.delete_subtree(&space.space_id, &rel_path)?;
+            activity.push(
+                ActivityKind::Delete,
+                &space.name,
+                rel_path,
+                0,
+                "Supprimé sur le serveur",
+            );
         }
         SyncAction::ResolveConflict { item, reason } => {
+            let rel_copy = item.rel_path.clone();
             preserve_local_conflict(
                 db,
                 echo,
@@ -738,6 +836,13 @@ async fn execute_action_detached(
                 local_sha1: sha1,
                 sync_state: "synced".into(),
             })?;
+            activity.push(
+                ActivityKind::Conflict,
+                &space.name,
+                rel_copy,
+                item.size,
+                reason,
+            );
         }
     }
 

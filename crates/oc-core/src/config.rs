@@ -66,7 +66,7 @@ impl Default for PerformanceConfig {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     pub account: Option<AccountConfig>,
     #[serde(default)]
@@ -75,6 +75,17 @@ pub struct AppConfig {
     pub performance: PerformanceConfig,
     #[serde(default = "default_ipc_port")]
     pub ipc_port: u16,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            account: None,
+            spaces: Vec::new(),
+            performance: PerformanceConfig::default(),
+            ipc_port: default_ipc_port(),
+        }
+    }
 }
 
 fn default_ipc_port() -> u16 {
