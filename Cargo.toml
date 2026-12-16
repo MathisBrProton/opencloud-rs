@@ -52,10 +52,16 @@ tray-icon = "0.19"
 url = "2.5"
 uuid = { version = "1.12", features = ["v4"] }
 windows = { version = "0.58", features = [
+    "Foundation",
+    "Security_Cryptography",
+    "Storage",
+    "Storage_Provider",
+    "Storage_Streams",
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Storage_CloudFilters",
     "Win32_Storage_FileSystem",
+    "Win32_System_Com",
     "Win32_System_CorrelationVector",
     "Win32_System_DataExchange",
     "Win32_System_IO",

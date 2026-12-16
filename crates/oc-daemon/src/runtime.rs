@@ -81,11 +81,18 @@ impl DaemonRuntime {
             tokens.clone(),
         );
 
-        let vfs_roots: Vec<(PathBuf, String, String)> = cfg
+        let vfs_roots: Vec<(PathBuf, String, String, String)> = cfg
             .spaces
             .iter()
             .filter(|s| s.mode == SyncMode::Vfs && !s.paused)
-            .map(|s| (s.local_path.clone(), s.space_id.clone(), s.dav_url.clone()))
+            .map(|s| {
+                (
+                    s.local_path.clone(),
+                    s.space_id.clone(),
+                    s.dav_url.clone(),
+                    s.name.clone(),
+                )
+            })
             .collect();
 
         for sp in &cfg.spaces {
@@ -100,11 +107,16 @@ impl DaemonRuntime {
         {
             let mut sessions = Vec::new();
             let mut space_dav_urls = HashMap::new();
-            for (_, sid, dav) in &vfs_roots {
+            for (_, sid, dav, _) in &vfs_roots {
                 space_dav_urls.insert(sid.clone(), dav.clone());
             }
             let handle = tokio::runtime::Handle::current();
-            for (root, _, _) in &vfs_roots {
+            for (root, sid, _, name) in &vfs_roots {
+                let _ = oc_vfs_win::register_sync_root(
+                    root,
+                    sid,
+                    &format!("OpenCloud RS - {name}"),
+                );
                 match oc_vfs_win::CfapiSession::connect(
                     root,
                     handle.clone(),

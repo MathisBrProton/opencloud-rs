@@ -3021,6 +3021,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "uuid",
  "windows",
 ]
 

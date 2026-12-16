@@ -13,7 +13,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::activity::{ActivityKind, ActivityLog};
 
-use crate::backend::{LocalSyncBackend, SyncBackend};
+use crate::backend::{LocalChangeDecision, LocalSyncBackend, SyncBackend};
 use crate::config::{AppConfig, SpaceSyncConfig};
 use crate::conflict::preserve_local_conflict;
 use crate::db::{SyncDb, SyncedItem};
@@ -425,6 +425,13 @@ impl SyncEngine {
         for ev in events {
             match ev.kind {
                 CoalescedKind::Upsert => {
+                    if backend
+                        .classify_local_event(&space.local_path, &ev.rel_path)
+                        .await?
+                        == LocalChangeDecision::SkipInSync
+                    {
+                        continue;
+                    }
                     let meta = backend.local_meta(&space.local_path, &ev.rel_path).await?;
                     let Some(meta) = meta else { continue };
                     if meta.is_dir {
@@ -598,6 +605,9 @@ async fn execute_action_detached(
         SyncAction::CreateLocalDir { rel_path, item } => {
             backend.ensure_dir(&space.local_path, &rel_path).await?;
             let meta = backend.local_meta(&space.local_path, &rel_path).await?;
+            let _ = backend
+                .mark_in_sync(&space.local_path, &space.space_id, &item.remote_id, &rel_path)
+                .await;
             db.upsert_item(&SyncedItem {
                 space_id: space.space_id.clone(),
                 rel_path,
@@ -618,6 +628,9 @@ async fn execute_action_detached(
                 .map(|i| (i.etag.clone(), i.remote_id.clone()))
                 .unwrap_or_default();
             let meta = backend.local_meta(&space.local_path, &rel_path).await?;
+            let _ = backend
+                .mark_in_sync(&space.local_path, &space.space_id, &remote_id, &rel_path)
+                .await;
             db.upsert_item(&SyncedItem {
                 space_id: space.space_id.clone(),
                 rel_path,
@@ -732,6 +745,9 @@ async fn execute_action_detached(
                             .unwrap_or_default(),
                     };
                     let rel_copy = rel_path.clone();
+                    let _ = backend
+                        .mark_in_sync(&space.local_path, &space.space_id, &remote_id, &rel_copy)
+                        .await;
                     db.upsert_item(&SyncedItem {
                         space_id: space.space_id.clone(),
                         rel_path,

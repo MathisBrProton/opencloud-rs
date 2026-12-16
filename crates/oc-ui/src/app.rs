@@ -82,7 +82,8 @@ pub struct OpenCloudApp {
 }
 
 impl OpenCloudApp {
-    pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        apply_theme(&cc.egui_ctx);
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .worker_threads(2)
@@ -112,6 +113,7 @@ impl OpenCloudApp {
         {
             let status_c = status.clone();
             let online_c = daemon_online.clone();
+            let ui_ctx = cc.egui_ctx.clone();
             std::thread::Builder::new()
                 .name("ui-ipc-poll".into())
                 .spawn(move || {
@@ -130,6 +132,7 @@ impl OpenCloudApp {
                                 *online_c.lock().unwrap() = false;
                             }
                         }
+                        ui_ctx.request_repaint();
                         std::thread::sleep(Duration::from_secs(1));
                     }
                 })
@@ -219,8 +222,12 @@ impl OpenCloudApp {
                 }
                 UiAsyncEvent::SpacesList(res) => match res {
                     Ok(list) => {
+                        let default_idx = list
+                            .iter()
+                            .position(|s| s.drive_type.eq_ignore_ascii_case("personal"))
+                            .unwrap_or(0);
                         self.remote_spaces = list;
-                        self.selected_remote_idx = 0;
+                        self.selected_remote_idx = default_idx;
                     }
                     Err(e) => self.banner_msg = Some((format!("Impossible de lister les Spaces : {e}"), true)),
                 },
@@ -259,9 +266,7 @@ impl OpenCloudApp {
 
 impl eframe::App for OpenCloudApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        apply_theme(ctx);
         self.process_async_events();
-        ctx.request_repaint_after(Duration::from_millis(400));
 
         // Handle dropped files anywhere on the Share tab
         let dropped: Vec<PathBuf> = ctx.input(|i| {

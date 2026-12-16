@@ -13,6 +13,12 @@ pub struct LocalMeta {
     pub mtime_unix: i64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalChangeDecision {
+    Upload,
+    SkipInSync,
+}
+
 /// Abstraction over local filesystem sync vs Windows CFAPI Virtual File System.
 #[async_trait]
 pub trait SyncBackend: Send + Sync {
@@ -33,6 +39,20 @@ pub trait SyncBackend: Send + Sync {
 
     fn is_vfs(&self) -> bool {
         false
+    }
+
+    async fn classify_local_event(&self, _root: &Path, _rel_path: &str) -> Result<LocalChangeDecision> {
+        Ok(LocalChangeDecision::Upload)
+    }
+
+    async fn mark_in_sync(
+        &self,
+        _root: &Path,
+        _space_id: &str,
+        _remote_id: &str,
+        _rel_path: &str,
+    ) -> Result<()> {
+        Ok(())
     }
 }
 

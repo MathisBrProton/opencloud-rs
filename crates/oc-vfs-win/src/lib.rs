@@ -3,7 +3,7 @@ pub mod identity;
 use std::path::Path;
 
 use async_trait::async_trait;
-use oc_core::backend::{LocalMeta, SyncBackend};
+use oc_core::backend::{LocalChangeDecision, LocalMeta, SyncBackend};
 use oc_core::watcher::EchoSuppressor;
 use oc_core::{CoreError, Result};
 use oc_protocol::webdav::DavItem;
@@ -15,38 +15,117 @@ mod win_impl {
     use std::path::Path;
     use std::sync::{Arc, Mutex};
 
+    use oc_core::backend::LocalChangeDecision;
     use oc_core::{CoreError, Result};
     use oc_protocol::auth::TokenManager;
     use oc_protocol::webdav::{download_to_writer, DavItem};
     use tokio::io::{AsyncWrite, AsyncWriteExt};
     use tokio::runtime::Handle;
     use tokio_util::sync::CancellationToken;
-    use windows::core::{HSTRING, PCWSTR};
-    use windows::Win32::Foundation::{NTSTATUS, STATUS_SUCCESS, STATUS_UNSUCCESSFUL};
+    use windows::core::{Interface, HSTRING, PCWSTR};
+    use windows::Security::Cryptography::{BinaryStringEncoding, CryptographicBuffer};
+    use windows::Storage::Provider::{
+        StorageProviderHardlinkPolicy, StorageProviderHydrationPolicy,
+        StorageProviderHydrationPolicyModifier, StorageProviderInSyncPolicy,
+        StorageProviderPopulationPolicy, StorageProviderSyncRootInfo,
+        StorageProviderSyncRootManager,
+    };
+    use windows::Storage::StorageFolder;
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, NTSTATUS, STATUS_SUCCESS, STATUS_UNSUCCESSFUL};
     use windows::Win32::Storage::CloudFilters::{
-        CfConnectSyncRoot, CfCreatePlaceholders, CfDehydratePlaceholder, CfDisconnectSyncRoot,
-        CfExecute, CfRegisterSyncRoot, CfReportProviderProgress, CfSetPinState,
+        CfConnectSyncRoot, CfConvertToPlaceholder, CfCreatePlaceholders, CfDehydratePlaceholder,
+        CfDisconnectSyncRoot, CfExecute, CfGetPlaceholderInfo, CfHydratePlaceholder,
+        CfRegisterSyncRoot, CfReportProviderProgress, CfSetInSyncState, CfSetPinState,
         CfUnregisterSyncRoot, CF_CALLBACK_INFO, CF_CALLBACK_PARAMETERS, CF_CALLBACK_REGISTRATION,
         CF_CALLBACK_TYPE_CANCEL_FETCH_DATA, CF_CALLBACK_TYPE_FETCH_DATA, CF_CALLBACK_TYPE_NONE,
-        CF_CONNECT_FLAG_REQUIRE_FULL_FILE_PATH, CF_CONNECT_FLAG_REQUIRE_PROCESS_INFO,
-        CF_CONNECTION_KEY, CF_CREATE_FLAG_NONE, CF_DEHYDRATE_FLAG_NONE, CF_HARDLINK_POLICY_NONE,
-        CF_HYDRATION_POLICY, CF_HYDRATION_POLICY_FULL, CF_HYDRATION_POLICY_MODIFIER_NONE,
-        CF_INSYNC_POLICY_TRACK_ALL, CF_OPERATION_INFO, CF_OPERATION_PARAMETERS,
-        CF_OPERATION_PARAMETERS_0, CF_OPERATION_TYPE_TRANSFER_DATA, CF_PIN_STATE_PINNED,
-        CF_PIN_STATE_UNPINNED, CF_PIN_STATE_UNSPECIFIED, CF_PLACEHOLDER_CREATE_INFO,
-        CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC, CF_POPULATION_POLICY, CF_POPULATION_POLICY_FULL,
-        CF_POPULATION_POLICY_MODIFIER_NONE, CF_REGISTER_FLAG_UPDATE, CF_SET_PIN_FLAG_NONE,
-        CF_SYNC_POLICIES, CF_SYNC_REGISTRATION,
+        CF_CALLBACK_TYPE_NOTIFY_DEHYDRATE, CF_CONNECT_FLAG_REQUIRE_FULL_FILE_PATH,
+        CF_CONNECT_FLAG_REQUIRE_PROCESS_INFO, CF_CONNECTION_KEY, CF_CONVERT_FLAG_MARK_IN_SYNC,
+        CF_CREATE_FLAG_NONE, CF_DEHYDRATE_FLAG_NONE, CF_HARDLINK_POLICY_NONE, CF_HYDRATE_FLAG_NONE,
+        CF_HYDRATION_POLICY, CF_HYDRATION_POLICY_FULL,
+        CF_HYDRATION_POLICY_MODIFIER_AUTO_DEHYDRATION_ALLOWED, CF_INSYNC_POLICY_TRACK_ALL,
+        CF_IN_SYNC_STATE_IN_SYNC, CF_OPERATION_INFO, CF_OPERATION_PARAMETERS,
+        CF_OPERATION_PARAMETERS_0, CF_OPERATION_PARAMETERS_0_1, CF_OPERATION_PARAMETERS_0_6,
+        CF_OPERATION_TYPE_ACK_DEHYDRATE, CF_OPERATION_TYPE_TRANSFER_DATA, CF_PIN_STATE_PINNED,
+        CF_PIN_STATE_UNPINNED, CF_PIN_STATE_UNSPECIFIED, CF_PLACEHOLDER_BASIC_INFO,
+        CF_PLACEHOLDER_CREATE_FLAG_DISABLE_ON_DEMAND_POPULATION,
+        CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC, CF_PLACEHOLDER_CREATE_INFO,
+        CF_PLACEHOLDER_INFO_BASIC, CF_POPULATION_POLICY, CF_POPULATION_POLICY_ALWAYS_FULL,
+        CF_POPULATION_POLICY_MODIFIER_NONE, CF_REGISTER_FLAG_UPDATE, CF_SET_IN_SYNC_FLAG_NONE,
+        CF_SET_PIN_FLAG_NONE, CF_SYNC_POLICIES, CF_SYNC_REGISTRATION,
     };
     use windows::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_BACKUP_SEMANTICS,
-        FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_DELETE, FILE_SHARE_READ,
-        FILE_SHARE_WRITE, OPEN_EXISTING,
+        CreateFileW, GetFileAttributesW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, INVALID_FILE_ATTRIBUTES, OPEN_EXISTING,
     };
+    use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 
     use crate::identity::FileIdentity;
 
     const CHUNK_SIZE: usize = 256 * 1024;
+    const FILE_ATTRIBUTE_PINNED_FLAG: u32 = 0x0008_0000;
+    const FILE_ATTRIBUTE_UNPINNED_FLAG: u32 = 0x0010_0000;
+    const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS_FLAG: u32 = 0x0040_0000;
+
+    fn try_register_winrt(abs_root: &Path, provider_id: &str, display_name: &str) -> Result<()> {
+        // SAFETY: Best-effort COM/WinRT init for the calling thread.
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+        let path_str = abs_root.to_string_lossy().to_string();
+        let folder = StorageFolder::GetFolderFromPathAsync(&HSTRING::from(path_str))
+            .map_err(|e| CoreError::Vfs(format!("GetFolderFromPathAsync: {e}")))?
+            .get()
+            .map_err(|e| CoreError::Vfs(format!("GetFolderFromPathAsync.get: {e}")))?;
+        let ifolder: windows::Storage::IStorageFolder = folder
+            .cast()
+            .map_err(|e| CoreError::Vfs(format!("cast IStorageFolder: {e}")))?;
+
+        let info = StorageProviderSyncRootInfo::new()
+            .map_err(|e| CoreError::Vfs(format!("StorageProviderSyncRootInfo::new: {e}")))?;
+        let id = format!("OpenCloudRS!default!{provider_id}");
+        info.SetId(&HSTRING::from(id))
+            .map_err(|e| CoreError::Vfs(e.to_string()))?;
+        info.SetPath(&ifolder)
+            .map_err(|e| CoreError::Vfs(e.to_string()))?;
+        info.SetDisplayNameResource(&HSTRING::from(display_name))
+            .map_err(|e| CoreError::Vfs(e.to_string()))?;
+        info.SetIconResource(&HSTRING::from("shell32.dll,-16763"))
+            .map_err(|e| CoreError::Vfs(e.to_string()))?;
+        info.SetHydrationPolicy(StorageProviderHydrationPolicy::Full)
+            .map_err(|e| CoreError::Vfs(e.to_string()))?;
+        info.SetHydrationPolicyModifier(
+            StorageProviderHydrationPolicyModifier::AutoDehydrationAllowed,
+        )
+        .map_err(|e| CoreError::Vfs(e.to_string()))?;
+        info.SetPopulationPolicy(StorageProviderPopulationPolicy::AlwaysFull)
+            .map_err(|e| CoreError::Vfs(e.to_string()))?;
+        info.SetInSyncPolicy(
+            StorageProviderInSyncPolicy::FileCreationTime
+                | StorageProviderInSyncPolicy::DirectoryCreationTime,
+        )
+        .map_err(|e| CoreError::Vfs(e.to_string()))?;
+        info.SetHardlinkPolicy(StorageProviderHardlinkPolicy::None)
+            .map_err(|e| CoreError::Vfs(e.to_string()))?;
+        info.SetAllowPinning(true)
+            .map_err(|e| CoreError::Vfs(e.to_string()))?;
+        info.SetShowSiblingsAsGroup(false)
+            .map_err(|e| CoreError::Vfs(e.to_string()))?;
+        info.SetVersion(&HSTRING::from(env!("CARGO_PKG_VERSION")))
+            .map_err(|e| CoreError::Vfs(e.to_string()))?;
+
+        let ctx_buf = CryptographicBuffer::ConvertStringToBinary(
+            &HSTRING::from(provider_id),
+            BinaryStringEncoding::Utf8,
+        )
+        .map_err(|e| CoreError::Vfs(e.to_string()))?;
+        info.SetContext(&ctx_buf)
+            .map_err(|e| CoreError::Vfs(e.to_string()))?;
+
+        StorageProviderSyncRootManager::Register(&info)
+            .map_err(|e| CoreError::Vfs(format!("StorageProviderSyncRootManager::Register: {e}")))?;
+        Ok(())
+    }
 
     pub fn register_sync_root(
         root_path: &Path,
@@ -56,7 +135,21 @@ mod win_impl {
         if !root_path.exists() {
             std::fs::create_dir_all(root_path)?;
         }
-        let root_h = HSTRING::from(root_path.as_os_str());
+        let abs_root = std::fs::canonicalize(root_path).unwrap_or_else(|_| root_path.to_path_buf());
+        // Strip \\?\ prefix if canonicalize added it so WinRT StorageFolder accepts it cleanly.
+        let clean_str = abs_root
+            .to_string_lossy()
+            .strip_prefix(r"\\?\")
+            .map(std::path::PathBuf::from)
+            .unwrap_or(abs_root);
+
+        if let Err(winrt_err) = try_register_winrt(&clean_str, provider_id, display_name) {
+            tracing::warn!("WinRT StorageProviderSyncRootManager::Register fallback ({winrt_err}); using CfRegisterSyncRoot");
+        } else {
+            return Ok(());
+        }
+
+        let root_h = HSTRING::from(clean_str.as_os_str());
         let name_h = HSTRING::from(display_name);
         let version_h = HSTRING::from(env!("CARGO_PKG_VERSION"));
         let id_bytes = provider_id.as_bytes();
@@ -76,10 +169,10 @@ mod win_impl {
             StructSize: std::mem::size_of::<CF_SYNC_POLICIES>() as u32,
             Hydration: CF_HYDRATION_POLICY {
                 Primary: CF_HYDRATION_POLICY_FULL,
-                Modifier: CF_HYDRATION_POLICY_MODIFIER_NONE,
+                Modifier: CF_HYDRATION_POLICY_MODIFIER_AUTO_DEHYDRATION_ALLOWED,
             },
             Population: CF_POPULATION_POLICY {
-                Primary: CF_POPULATION_POLICY_FULL,
+                Primary: CF_POPULATION_POLICY_ALWAYS_FULL,
                 Modifier: CF_POPULATION_POLICY_MODIFIER_NONE,
             },
             InSync: CF_INSYNC_POLICY_TRACK_ALL,
@@ -96,11 +189,32 @@ mod win_impl {
     }
 
     pub fn unregister_sync_root(root_path: &Path) -> Result<()> {
-        let root_h = HSTRING::from(root_path.as_os_str());
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+        let abs_root = std::fs::canonicalize(root_path).unwrap_or_else(|_| root_path.to_path_buf());
+        let clean_str = abs_root
+            .to_string_lossy()
+            .strip_prefix(r"\\?\")
+            .map(ToString::to_string)
+            .unwrap_or_else(|| abs_root.to_string_lossy().to_string());
+
+        if let Ok(op) = StorageFolder::GetFolderFromPathAsync(&HSTRING::from(&clean_str)) {
+            if let Ok(folder) = op.get() {
+                if let Ok(ifolder) = folder.cast::<windows::Storage::IStorageFolder>() {
+                    if let Ok(info) = StorageProviderSyncRootManager::GetSyncRootInformationForFolder(&ifolder) {
+                        if let Ok(id) = info.Id() {
+                            let _ = StorageProviderSyncRootManager::Unregister(&id);
+                        }
+                    }
+                }
+            }
+        }
+
+        let root_h = HSTRING::from(clean_str.as_str());
         // SAFETY: `root_h` is a valid null-terminated UTF-16 string.
         unsafe {
-            CfUnregisterSyncRoot(&root_h)
-                .map_err(|e| CoreError::Vfs(format!("CfUnregisterSyncRoot failed: {e}")))?;
+            let _ = CfUnregisterSyncRoot(&root_h);
         }
         Ok(())
     }
@@ -114,6 +228,22 @@ mod win_impl {
         let parent = full.parent().unwrap_or(root_path);
         if !parent.exists() {
             std::fs::create_dir_all(parent)?;
+        }
+
+        if full.exists() {
+            if item.is_dir {
+                let _ = convert_or_mark_in_sync(&full, space_id, &item.remote_id, &item.rel_path);
+                return Ok(());
+            }
+            let attrs = unsafe { GetFileAttributesW(&HSTRING::from(full.as_os_str())) };
+            if attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS_FLAG) != 0 {
+                // Dehydrated placeholder updated remotely -> replace cleanly.
+                let _ = std::fs::remove_file(&full);
+            } else {
+                // Hydrated/pinned file will be updated via streaming download by caller if needed.
+                let _ = convert_or_mark_in_sync(&full, space_id, &item.remote_id, &item.rel_path);
+                return Ok(());
+            }
         }
 
         let Some(file_name) = full.file_name() else {
@@ -131,10 +261,17 @@ mod win_impl {
         .map_err(|e| CoreError::Vfs(e.to_string()))?;
 
         let win_time = unix_to_windows_filetime(item.mtime_unix);
-        let attrs = if item.is_dir {
-            FILE_ATTRIBUTE_DIRECTORY.0
+        let (attrs, flags) = if item.is_dir {
+            (
+                FILE_ATTRIBUTE_DIRECTORY.0,
+                CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC
+                    | CF_PLACEHOLDER_CREATE_FLAG_DISABLE_ON_DEMAND_POPULATION,
+            )
         } else {
-            FILE_ATTRIBUTE_NORMAL.0
+            (
+                FILE_ATTRIBUTE_NORMAL.0,
+                CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC,
+            )
         };
 
         let mut info = CF_PLACEHOLDER_CREATE_INFO {
@@ -151,7 +288,7 @@ mod win_impl {
             },
             FileIdentity: identity.as_ptr() as *const c_void,
             FileIdentityLength: identity.len() as u32,
-            Flags: CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC,
+            Flags: flags,
             Result: windows::core::HRESULT(0),
             CreateUsn: 0,
         };
@@ -170,15 +307,93 @@ mod win_impl {
         Ok(())
     }
 
+    pub fn convert_or_mark_in_sync(
+        path: &Path,
+        space_id: &str,
+        remote_id: &str,
+        rel_path: &str,
+    ) -> Result<()> {
+        if !path.exists() {
+            return Ok(());
+        }
+        let is_dir = path.is_dir();
+        let h = open_cf_handle(path, is_dir)?;
+        let identity = FileIdentity {
+            space_id: space_id.to_string(),
+            remote_id: remote_id.to_string(),
+            rel_path: rel_path.to_string(),
+        }
+        .encode()
+        .map_err(|e| CoreError::Vfs(e.to_string()))?;
+
+        // SAFETY: `h` is a valid open handle and `identity` remains alive during the call.
+        let conv_res = unsafe {
+            CfConvertToPlaceholder(
+                h,
+                Some(identity.as_ptr() as *const c_void),
+                identity.len() as u32,
+                CF_CONVERT_FLAG_MARK_IN_SYNC,
+                None,
+                None,
+            )
+        };
+        if conv_res.is_err() {
+            // Already a placeholder -> ensure it is marked IN_SYNC.
+            unsafe {
+                let _ = CfSetInSyncState(h, CF_IN_SYNC_STATE_IN_SYNC, CF_SET_IN_SYNC_FLAG_NONE, None);
+            }
+        }
+        unsafe {
+            let _ = CloseHandle(h);
+        }
+        Ok(())
+    }
+
+    pub fn hydrate_file(path: &Path) -> Result<()> {
+        let h = open_cf_handle(path, false)?;
+        let res = unsafe { CfHydratePlaceholder(h, 0, -1, CF_HYDRATE_FLAG_NONE, None) };
+        unsafe {
+            let _ = CloseHandle(h);
+        }
+        res.map_err(|e| CoreError::Vfs(format!("CfHydratePlaceholder failed: {e}")))
+    }
+
+    pub fn hydrate_tree(path: &Path) {
+        if !path.exists() {
+            return;
+        }
+        if !path.is_dir() {
+            let _ = hydrate_file(path);
+            return;
+        }
+        let mut stack = vec![path.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            if let Ok(rd) = std::fs::read_dir(&dir) {
+                for entry in rd.flatten() {
+                    let p = entry.path();
+                    if p.is_dir() {
+                        stack.push(p);
+                    } else {
+                        let attrs = unsafe { GetFileAttributesW(&HSTRING::from(p.as_os_str())) };
+                        if attrs != INVALID_FILE_ATTRIBUTES
+                            && (attrs & FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS_FLAG) != 0
+                        {
+                            let _ = hydrate_file(&p);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     pub fn dehydrate_file(path: &Path) -> Result<()> {
         let h = open_cf_handle(path, false)?;
         // SAFETY: `h` is a valid file handle opened with write permissions.
+        let res = unsafe { CfDehydratePlaceholder(h, 0, -1, CF_DEHYDRATE_FLAG_NONE, None) };
         unsafe {
-            CfDehydratePlaceholder(h, 0, -1, CF_DEHYDRATE_FLAG_NONE, None)
-                .map_err(|e| CoreError::Vfs(format!("CfDehydratePlaceholder failed: {e}")))?;
-            let _ = windows::Win32::Foundation::CloseHandle(h);
+            let _ = CloseHandle(h);
         }
-        Ok(())
+        res.map_err(|e| CoreError::Vfs(format!("CfDehydratePlaceholder failed: {e}")))
     }
 
     pub fn set_pin_state(path: &Path, pinned: Option<bool>) -> Result<()> {
@@ -189,18 +404,84 @@ mod win_impl {
             None => CF_PIN_STATE_UNSPECIFIED,
         };
         // SAFETY: `h` is a valid handle.
+        let res = unsafe { CfSetPinState(h, state, CF_SET_PIN_FLAG_NONE, None) };
         unsafe {
-            CfSetPinState(h, state, CF_SET_PIN_FLAG_NONE, None)
-                .map_err(|e| CoreError::Vfs(format!("CfSetPinState failed: {e}")))?;
-            let _ = windows::Win32::Foundation::CloseHandle(h);
+            let _ = CloseHandle(h);
         }
-        Ok(())
+        res.map_err(|e| CoreError::Vfs(format!("CfSetPinState failed: {e}")))
     }
 
-    fn open_cf_handle(
-        path: &Path,
-        is_dir: bool,
-    ) -> Result<windows::Win32::Foundation::HANDLE> {
+    pub fn is_file_hydrated_on_disk(path: &Path) -> bool {
+        let attrs = unsafe { GetFileAttributesW(&HSTRING::from(path.as_os_str())) };
+        attrs != INVALID_FILE_ATTRIBUTES
+            && (attrs & FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS_FLAG) == 0
+    }
+
+    pub fn classify_local_path(path: &Path) -> LocalChangeDecision {
+        if !path.exists() {
+            return LocalChangeDecision::Upload;
+        }
+        let attrs = unsafe { GetFileAttributesW(&HSTRING::from(path.as_os_str())) };
+        if attrs == INVALID_FILE_ATTRIBUTES {
+            return LocalChangeDecision::Upload;
+        }
+        let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
+        let is_dehydrated = (attrs & FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS_FLAG) != 0;
+        let is_pinned = (attrs & FILE_ATTRIBUTE_PINNED_FLAG) != 0;
+        let is_unpinned = (attrs & FILE_ATTRIBUTE_UNPINNED_FLAG) != 0;
+
+        // "Toujours conserver sur cet appareil" -> hydrate in background, do not re-upload.
+        if is_pinned && (is_dir || is_dehydrated) {
+            let p = path.to_path_buf();
+            std::thread::spawn(move || hydrate_tree(&p));
+            return LocalChangeDecision::SkipInSync;
+        }
+
+        // "Libérer de l'espace" -> dehydrate in background, do not re-upload.
+        if is_unpinned && !is_dir && !is_dehydrated {
+            let p = path.to_path_buf();
+            std::thread::spawn(move || {
+                let _ = dehydrate_file(&p);
+            });
+            return LocalChangeDecision::SkipInSync;
+        }
+
+        if is_dehydrated {
+            return LocalChangeDecision::SkipInSync;
+        }
+
+        // Check placeholder InSync state so hydration completions don't trigger phantom uploads.
+        if let Ok(h) = open_cf_handle(path, is_dir) {
+            let mut buf = [0u8; 512];
+            let mut returned = 0u32;
+            let ok = unsafe {
+                CfGetPlaceholderInfo(
+                    h,
+                    CF_PLACEHOLDER_INFO_BASIC,
+                    buf.as_mut_ptr() as *mut c_void,
+                    buf.len() as u32,
+                    Some(&mut returned),
+                )
+                .is_ok()
+            };
+            unsafe {
+                let _ = CloseHandle(h);
+            }
+            if ok && returned as usize >= std::mem::size_of::<CF_PLACEHOLDER_BASIC_INFO>() {
+                // SAFETY: buffer is aligned enough? Read unaligned to be 100% sound.
+                let basic = unsafe {
+                    std::ptr::read_unaligned(buf.as_ptr() as *const CF_PLACEHOLDER_BASIC_INFO)
+                };
+                if basic.InSyncState == CF_IN_SYNC_STATE_IN_SYNC {
+                    return LocalChangeDecision::SkipInSync;
+                }
+            }
+        }
+
+        LocalChangeDecision::Upload
+    }
+
+    fn open_cf_handle(path: &Path, is_dir: bool) -> Result<HANDLE> {
         let path_h = HSTRING::from(path.as_os_str());
         let flags = if is_dir {
             FILE_FLAG_BACKUP_SEMANTICS
@@ -236,7 +517,7 @@ mod win_impl {
         in_flight: Mutex<HashMap<i64, CancellationToken>>,
     }
 
-    /// Active Windows Cloud Filter connection handling `FETCH_DATA` hydration callbacks.
+    /// Active Windows Cloud Filter connection handling `FETCH_DATA` and `NOTIFY_DEHYDRATE` callbacks.
     pub struct CfapiSession {
         connection_key: CF_CONNECTION_KEY,
         _ctx: Arc<SessionContext>,
@@ -267,6 +548,10 @@ mod win_impl {
                 CF_CALLBACK_REGISTRATION {
                     Type: CF_CALLBACK_TYPE_CANCEL_FETCH_DATA,
                     Callback: Some(on_cancel_fetch_data),
+                },
+                CF_CALLBACK_REGISTRATION {
+                    Type: CF_CALLBACK_TYPE_NOTIFY_DEHYDRATE,
+                    Callback: Some(on_notify_dehydrate),
                 },
                 CF_CALLBACK_REGISTRATION {
                     Type: CF_CALLBACK_TYPE_NONE,
@@ -301,6 +586,34 @@ mod win_impl {
                 let _ = CfDisconnectSyncRoot(self.connection_key);
             }
         }
+    }
+
+    unsafe extern "system" fn on_notify_dehydrate(
+        callback_info: *const CF_CALLBACK_INFO,
+        _callback_params: *const CF_CALLBACK_PARAMETERS,
+    ) {
+        let info = &*callback_info;
+        let op_info = CF_OPERATION_INFO {
+            StructSize: std::mem::size_of::<CF_OPERATION_INFO>() as u32,
+            Type: CF_OPERATION_TYPE_ACK_DEHYDRATE,
+            ConnectionKey: info.ConnectionKey,
+            TransferKey: info.TransferKey,
+            CorrelationVector: info.CorrelationVector,
+            SyncStatus: std::ptr::null(),
+            RequestKey: info.RequestKey,
+        };
+        let mut op_params = CF_OPERATION_PARAMETERS {
+            ParamSize: std::mem::size_of::<CF_OPERATION_PARAMETERS>() as u32,
+            Anonymous: CF_OPERATION_PARAMETERS_0 {
+                AckDehydrate: CF_OPERATION_PARAMETERS_0_1 {
+                    Flags: Default::default(),
+                    CompletionStatus: STATUS_SUCCESS,
+                    FileIdentity: info.FileIdentity,
+                    FileIdentityLength: info.FileIdentityLength,
+                },
+            },
+        };
+        let _ = CfExecute(&op_info, &mut op_params);
     }
 
     unsafe extern "system" fn on_fetch_data(
@@ -412,7 +725,7 @@ mod win_impl {
             let op_params = CF_OPERATION_PARAMETERS {
                 ParamSize: std::mem::size_of::<CF_OPERATION_PARAMETERS>() as u32,
                 Anonymous: CF_OPERATION_PARAMETERS_0 {
-                    TransferData: windows::Win32::Storage::CloudFilters::CF_OPERATION_PARAMETERS_0_6 {
+                    TransferData: CF_OPERATION_PARAMETERS_0_6 {
                         Flags: Default::default(),
                         CompletionStatus: status,
                         Buffer: self.buf.as_ptr() as *const c_void,
@@ -477,8 +790,8 @@ mod win_impl {
 
 #[cfg(windows)]
 pub use win_impl::{
-    create_placeholder_item, dehydrate_file, register_sync_root, set_pin_state,
-    unregister_sync_root, CfapiSession,
+    convert_or_mark_in_sync, create_placeholder_item, dehydrate_file, hydrate_file,
+    register_sync_root, set_pin_state, unregister_sync_root, CfapiSession,
 };
 
 #[cfg(not(windows))]
@@ -491,7 +804,8 @@ pub fn unregister_sync_root(_root_path: &Path) -> Result<()> {
     Err(CoreError::Vfs("Windows CFAPI is only available on Windows".into()))
 }
 
-/// Windows Cloud Filter API `SyncBackend`: projects instant zero-byte placeholders in Explorer.
+/// Windows Cloud Filter API `SyncBackend`: projects instant zero-byte placeholders in Explorer,
+/// keeps pinned files updated, and marks uploaded items IN_SYNC.
 pub struct VfsSyncBackend {
     pub space_id: String,
     pub echo: EchoSuppressor,
@@ -519,9 +833,9 @@ impl SyncBackend for VfsSyncBackend {
 
     async fn download_item(
         &self,
-        _http: &reqwest::Client,
-        _token: &str,
-        _space_dav_url: &str,
+        http: &reqwest::Client,
+        token: &str,
+        space_dav_url: &str,
         root: &Path,
         item: &DavItem,
     ) -> Result<(Option<String>, i64)> {
@@ -529,6 +843,35 @@ impl SyncBackend for VfsSyncBackend {
         self.echo.suppress(&target);
         #[cfg(windows)]
         {
+            if target.exists() && !item.is_dir && win_impl::is_file_hydrated_on_disk(&target) {
+                // Hydrated/pinned file updated remotely -> stream new content & mark in-sync.
+                let parent = target.parent().unwrap_or(root);
+                let tmp = parent.join(format!(".oc-rs-tmp.{}", uuid::Uuid::new_v4()));
+                self.echo.suppress(&tmp);
+                let mut f = tokio::fs::File::create(&tmp).await?;
+                oc_protocol::webdav::download_to_writer(
+                    http,
+                    token,
+                    space_dav_url,
+                    &item.rel_path,
+                    &mut f,
+                    None,
+                )
+                .await?;
+                drop(f);
+                let sha1 = oc_protocol::webdav::sha1_file(&tmp).await?;
+                tokio::fs::rename(&tmp, &target).await?;
+                let sp_id = self.space_id.clone();
+                let rid = item.remote_id.clone();
+                let rel = item.rel_path.clone();
+                let tgt = target.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    win_impl::convert_or_mark_in_sync(&tgt, &sp_id, &rid, &rel)
+                })
+                .await;
+                return Ok((Some(sha1), item.mtime_unix));
+            }
+
             let root_owned = root.to_path_buf();
             let space_id = self.space_id.clone();
             let item_clone = item.clone();
@@ -541,7 +884,7 @@ impl SyncBackend for VfsSyncBackend {
         }
         #[cfg(not(windows))]
         {
-            let _ = item;
+            let _ = (http, token, space_dav_url, item);
             Err(CoreError::Vfs("Windows CFAPI is only available on Windows".into()))
         }
     }
@@ -582,5 +925,46 @@ impl SyncBackend for VfsSyncBackend {
 
     fn is_vfs(&self) -> bool {
         true
+    }
+
+    async fn classify_local_event(&self, root: &Path, rel_path: &str) -> Result<LocalChangeDecision> {
+        #[cfg(windows)]
+        {
+            let target = root.join(rel_path.replace('/', std::path::MAIN_SEPARATOR_STR));
+            Ok(tokio::task::spawn_blocking(move || win_impl::classify_local_path(&target))
+                .await
+                .unwrap_or(LocalChangeDecision::Upload))
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (root, rel_path);
+            Ok(LocalChangeDecision::Upload)
+        }
+    }
+
+    async fn mark_in_sync(
+        &self,
+        root: &Path,
+        space_id: &str,
+        remote_id: &str,
+        rel_path: &str,
+    ) -> Result<()> {
+        #[cfg(windows)]
+        {
+            let target = root.join(rel_path.replace('/', std::path::MAIN_SEPARATOR_STR));
+            self.echo.suppress(&target);
+            let sp = space_id.to_string();
+            let rid = remote_id.to_string();
+            let rel = rel_path.to_string();
+            let _ = tokio::task::spawn_blocking(move || {
+                win_impl::convert_or_mark_in_sync(&target, &sp, &rid, &rel)
+            })
+            .await;
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (root, space_id, remote_id, rel_path);
+        }
+        Ok(())
     }
 }
