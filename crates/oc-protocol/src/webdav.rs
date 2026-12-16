@@ -1,0 +1,525 @@
+use std::path::Path;
+
+use futures_util::StreamExt;
+use percent_encoding::{utf8_percent_encode, AsciiSet, CONTROLS};
+use sha1::{Digest, Sha1};
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio_util::io::ReaderStream;
+
+use crate::{ProtocolError, Result};
+
+/// Characters to percent-encode in individual WebDAV path segments.
+const SEGMENT_ENCODE_SET: &AsciiSet = &CONTROLS
+    .add(b' ')
+    .add(b'"')
+    .add(b'#')
+    .add(b'%')
+    .add(b'<')
+    .add(b'>')
+    .add(b'?')
+    .add(b'`')
+    .add(b'{')
+    .add(b'}')
+    .add(b'[')
+    .add(b']')
+    .add(b'&')
+    .add(b'+')
+    .add(b'=');
+
+const PROPFIND_BODY: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<d:propfind xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns">
+  <d:prop>
+    <d:getetag/>
+    <d:getlastmodified/>
+    <d:getcontentlength/>
+    <d:resourcetype/>
+    <oc:id/>
+    <oc:fileid/>
+    <oc:permissions/>
+    <oc:size/>
+    <oc:checksums/>
+  </d:prop>
+</d:propfind>"#;
+
+/// Metadata for a single file or directory returned by WebDAV `PROPFIND`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DavItem {
+    /// Path relative to the space root (empty string `""` for the space root itself).
+    pub rel_path: String,
+    pub is_dir: bool,
+    pub etag: String,
+    pub size: u64,
+    pub mtime_unix: i64,
+    pub remote_id: String,
+    pub sha1: Option<String>,
+    pub permissions: String,
+}
+
+/// Normalizes HTTP/WebDAV ETags by trimming whitespace, weak `W/` prefix, and surrounding quotes.
+pub fn normalize_etag(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let no_weak = trimmed.strip_prefix("W/").unwrap_or(trimmed).trim();
+    no_weak.trim_matches('"').to_string()
+}
+
+/// Encodes a relative path onto a Space WebDAV base URL, keeping `$` in the space ID intact.
+pub fn encode_dav_path(space_dav_url: &str, rel_path: &str) -> String {
+    let base = space_dav_url.trim_end_matches('/');
+    let clean = rel_path.trim_matches('/');
+    if clean.is_empty() {
+        return format!("{base}/");
+    }
+    let encoded_segments: Vec<String> = clean
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .map(|seg| utf8_percent_encode(seg, SEGMENT_ENCODE_SET).to_string())
+        .collect();
+    format!("{base}/{}", encoded_segments.join("/"))
+}
+
+/// Computes SHA-1 hex digest of a local file using streaming I/O (zero full-file RAM buffer).
+pub async fn sha1_file(path: &Path) -> Result<String> {
+    let mut file = tokio::fs::File::open(path).await?;
+    let mut hasher = Sha1::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+/// Parses an OpenCloud/WebDAV `multistatus` XML response into `DavItem` entries.
+pub fn parse_propfind_xml(base_dav_url: &str, xml_text: &str) -> Result<Vec<DavItem>> {
+    let base_path = url::Url::parse(base_dav_url)
+        .map(|u| u.path().trim_matches('/').to_string())
+        .unwrap_or_default();
+
+    let doc = roxmltree::Document::parse(xml_text)?;
+    let mut items = Vec::new();
+
+    for response in doc
+        .descendants()
+        .filter(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case("response"))
+    {
+        let href_raw = response
+            .children()
+            .find(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case("href"))
+            .and_then(|n| n.text())
+            .unwrap_or("");
+
+        let href_path = if href_raw.starts_with("http://") || href_raw.starts_with("https://") {
+            url::Url::parse(href_raw)
+                .map(|u| u.path().to_string())
+                .unwrap_or_else(|_| href_raw.to_string())
+        } else {
+            href_raw.to_string()
+        };
+
+        let decoded_path = percent_encoding::percent_decode_str(&href_path)
+            .decode_utf8_lossy()
+            .trim_matches('/')
+            .to_string();
+
+        let rel_path = if decoded_path == base_path {
+            String::new()
+        } else if let Some(rest) = decoded_path.strip_prefix(&(base_path.clone() + "/")) {
+            rest.trim_matches('/').to_string()
+        } else {
+            decoded_path
+        };
+
+        // Pick the 200 OK propstat if multiple exist, otherwise the first propstat.
+        let propstat = response
+            .children()
+            .filter(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case("propstat"))
+            .find(|ps| {
+                ps.children()
+                    .find(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case("status"))
+                    .and_then(|n| n.text())
+                    .is_some_and(|s| s.contains("200"))
+            })
+            .or_else(|| {
+                response
+                    .children()
+                    .find(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case("propstat"))
+            });
+
+        let Some(propstat) = propstat else {
+            continue;
+        };
+        let Some(prop) = propstat
+            .children()
+            .find(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case("prop"))
+        else {
+            continue;
+        };
+
+        let is_dir = prop
+            .children()
+            .find(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case("resourcetype"))
+            .is_some_and(|rt| {
+                rt.children()
+                    .any(|c| c.is_element() && c.tag_name().name().eq_ignore_ascii_case("collection"))
+            });
+
+        let etag = find_child_text(&prop, "getetag")
+            .map(normalize_etag)
+            .unwrap_or_default();
+
+        let size = find_child_text(&prop, "size")
+            .or_else(|| find_child_text(&prop, "getcontentlength"))
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+
+        let mtime_unix = find_child_text(&prop, "getlastmodified")
+            .and_then(|s| chrono::DateTime::parse_from_rfc2822(s.trim()).ok())
+            .map(|dt| dt.timestamp())
+            .unwrap_or(0);
+
+        let remote_id = find_child_text(&prop, "id")
+            .or_else(|| find_child_text(&prop, "fileid"))
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+
+        let permissions = find_child_text(&prop, "permissions")
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+
+        let sha1 = prop
+            .descendants()
+            .find(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case("checksum"))
+            .and_then(|n| n.text())
+            .and_then(extract_sha1_from_checksums);
+
+        items.push(DavItem {
+            rel_path,
+            is_dir,
+            etag,
+            size,
+            mtime_unix,
+            remote_id,
+            sha1,
+            permissions,
+        });
+    }
+
+    Ok(items)
+}
+
+fn find_child_text<'a>(parent: &roxmltree::Node<'a, 'a>, local_name: &str) -> Option<&'a str> {
+    parent
+        .children()
+        .find(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case(local_name))
+        .and_then(|n| n.text())
+}
+
+fn extract_sha1_from_checksums(raw: &str) -> Option<String> {
+    for part in raw.split_whitespace() {
+        if let Some(hex_val) = part.strip_prefix("SHA1:") {
+            return Some(hex_val.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+/// Performs a WebDAV `PROPFIND` with `Depth: 0` or `Depth: 1`.
+pub async fn propfind(
+    http: &reqwest::Client,
+    bearer_token: &str,
+    space_dav_url: &str,
+    rel_path: &str,
+    depth: u8,
+) -> Result<Vec<DavItem>> {
+    let url = encode_dav_path(space_dav_url, rel_path);
+    let method = reqwest::Method::from_bytes(b"PROPFIND").expect("valid PROPFIND method");
+    let resp = http
+        .request(method, &url)
+        .bearer_auth(bearer_token)
+        .header("Depth", depth.to_string())
+        .header("Content-Type", "application/xml; charset=utf-8")
+        .body(PROPFIND_BODY)
+        .send()
+        .await?;
+
+    let status = resp.status();
+    if status.as_u16() == 401 {
+        return Err(ProtocolError::Unauthorized);
+    }
+    if status.as_u16() == 404 {
+        return Err(ProtocolError::NotFound(url));
+    }
+    let text = resp.text().await?;
+    if !status.is_success() && status.as_u16() != 207 {
+        return Err(ProtocolError::HttpStatus {
+            status: status.as_u16(),
+            body: text,
+        });
+    }
+
+    parse_propfind_xml(space_dav_url, &text)
+}
+
+/// Streams a WebDAV `GET` (or byte-range `GET`) directly into `writer` without buffering the whole file in RAM.
+pub async fn download_to_writer<W: AsyncWrite + Unpin>(
+    http: &reqwest::Client,
+    bearer_token: &str,
+    space_dav_url: &str,
+    rel_path: &str,
+    writer: &mut W,
+    range: Option<(u64, u64)>,
+) -> Result<(u64, Option<String>)> {
+    let url = encode_dav_path(space_dav_url, rel_path);
+    let mut req = http.get(&url).bearer_auth(bearer_token);
+    if let Some((start, end_inclusive)) = range {
+        req = req.header("Range", format!("bytes={start}-{end_inclusive}"));
+    }
+
+    let resp = req.send().await?;
+    let status = resp.status();
+    if status.as_u16() == 401 {
+        return Err(ProtocolError::Unauthorized);
+    }
+    if status.as_u16() == 404 {
+        return Err(ProtocolError::NotFound(url));
+    }
+    if !status.is_success() && status.as_u16() != 206 {
+        let body = resp.text().await.unwrap_or_default();
+        return Err(ProtocolError::HttpStatus {
+            status: status.as_u16(),
+            body,
+        });
+    }
+
+    let etag = resp
+        .headers()
+        .get("etag")
+        .and_then(|v| v.to_str().ok())
+        .map(normalize_etag);
+
+    let mut stream = resp.bytes_stream();
+    let mut written: u64 = 0;
+    while let Some(chunk) = stream.next().await {
+        let bytes = chunk?;
+        writer.write_all(&bytes).await?;
+        written += bytes.len() as u64;
+    }
+    writer.flush().await?;
+    Ok((written, etag))
+}
+
+/// Uploads a local file via streaming WebDAV `PUT`, returning the new normalized ETag if provided.
+#[allow(clippy::too_many_arguments)]
+pub async fn upload_put(
+    http: &reqwest::Client,
+    bearer_token: &str,
+    space_dav_url: &str,
+    rel_path: &str,
+    local_path: &Path,
+    mtime_unix: i64,
+    sha1_hex: Option<&str>,
+    if_match_etag: Option<&str>,
+) -> Result<Option<String>> {
+    let url = encode_dav_path(space_dav_url, rel_path);
+    let file = tokio::fs::File::open(local_path).await?;
+    let len = file.metadata().await?.len();
+    let stream = ReaderStream::with_capacity(file, 64 * 1024);
+    let body = reqwest::Body::wrap_stream(stream);
+
+    let mut req = http
+        .put(&url)
+        .bearer_auth(bearer_token)
+        .header("Content-Length", len.to_string())
+        .header("X-OC-Mtime", mtime_unix.to_string());
+
+    if let Some(sha1) = sha1_hex {
+        req = req.header("OC-Checksum", format!("SHA1:{sha1}"));
+    }
+    if let Some(etag) = if_match_etag {
+        if !etag.is_empty() {
+            req = req.header("If-Match", format!("\"{etag}\""));
+        }
+    }
+
+    let resp = req.body(body).send().await?;
+    let status = resp.status();
+    let resp_etag = resp
+        .headers()
+        .get("etag")
+        .or_else(|| resp.headers().get("oc-etag"))
+        .and_then(|v| v.to_str().ok())
+        .map(normalize_etag);
+
+    match status.as_u16() {
+        401 => Err(ProtocolError::Unauthorized),
+        412 => Err(ProtocolError::PreconditionFailed { etag: resp_etag }),
+        423 => Err(ProtocolError::Locked),
+        429 => {
+            let retry = resp
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok());
+            Err(ProtocolError::RateLimited {
+                retry_after_secs: retry,
+            })
+        }
+        code if (200..300).contains(&code) => Ok(resp_etag),
+        code => {
+            let body = resp.text().await.unwrap_or_default();
+            Err(ProtocolError::HttpStatus { status: code, body })
+        }
+    }
+}
+
+/// Creates a directory via WebDAV `MKCOL` (idempotent on 405 Method Not Allowed when already present).
+pub async fn mkcol(
+    http: &reqwest::Client,
+    bearer_token: &str,
+    space_dav_url: &str,
+    rel_path: &str,
+) -> Result<()> {
+    let url = encode_dav_path(space_dav_url, rel_path);
+    let method = reqwest::Method::from_bytes(b"MKCOL").expect("valid MKCOL method");
+    let resp = http.request(method, &url).bearer_auth(bearer_token).send().await?;
+    let status = resp.status().as_u16();
+    match status {
+        200..=299 | 405 => Ok(()),
+        401 => Err(ProtocolError::Unauthorized),
+        423 => Err(ProtocolError::Locked),
+        _ => {
+            let body = resp.text().await.unwrap_or_default();
+            Err(ProtocolError::HttpStatus { status, body })
+        }
+    }
+}
+
+/// Deletes a remote file or directory via WebDAV `DELETE` (idempotent on 404).
+pub async fn delete(
+    http: &reqwest::Client,
+    bearer_token: &str,
+    space_dav_url: &str,
+    rel_path: &str,
+) -> Result<()> {
+    let url = encode_dav_path(space_dav_url, rel_path);
+    let resp = http.delete(&url).bearer_auth(bearer_token).send().await?;
+    let status = resp.status().as_u16();
+    match status {
+        200..=299 | 404 => Ok(()),
+        401 => Err(ProtocolError::Unauthorized),
+        423 => Err(ProtocolError::Locked),
+        _ => {
+            let body = resp.text().await.unwrap_or_default();
+            Err(ProtocolError::HttpStatus { status, body })
+        }
+    }
+}
+
+/// Moves or renames a remote item via WebDAV `MOVE`.
+pub async fn move_item(
+    http: &reqwest::Client,
+    bearer_token: &str,
+    space_dav_url: &str,
+    from_rel_path: &str,
+    to_rel_path: &str,
+    overwrite: bool,
+) -> Result<()> {
+    let from_url = encode_dav_path(space_dav_url, from_rel_path);
+    let to_url = encode_dav_path(space_dav_url, to_rel_path);
+    let method = reqwest::Method::from_bytes(b"MOVE").expect("valid MOVE method");
+    let resp = http
+        .request(method, &from_url)
+        .bearer_auth(bearer_token)
+        .header("Destination", to_url)
+        .header("Overwrite", if overwrite { "T" } else { "F" })
+        .send()
+        .await?;
+    let status = resp.status().as_u16();
+    match status {
+        200..=299 => Ok(()),
+        401 => Err(ProtocolError::Unauthorized),
+        404 => Err(ProtocolError::NotFound(from_url)),
+        412 => Err(ProtocolError::PreconditionFailed { etag: None }),
+        423 => Err(ProtocolError::Locked),
+        _ => {
+            let body = resp.text().await.unwrap_or_default();
+            Err(ProtocolError::HttpStatus { status, body })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_etags() {
+        assert_eq!(normalize_etag("\"abc123\""), "abc123");
+        assert_eq!(normalize_etag("W/\"def456\""), "def456");
+        assert_eq!(normalize_etag("  xyz  "), "xyz");
+    }
+
+    #[test]
+    fn encodes_dav_paths_preserving_space_dollar() {
+        let base = "https://oc.example/dav/spaces/76fa$cfa5";
+        assert_eq!(
+            encode_dav_path(base, "Mon Dossier/résumé #1.pdf"),
+            "https://oc.example/dav/spaces/76fa$cfa5/Mon%20Dossier/r%C3%A9sum%C3%A9%20%231.pdf"
+        );
+        assert_eq!(
+            encode_dav_path(base, ""),
+            "https://oc.example/dav/spaces/76fa$cfa5/"
+        );
+    }
+
+    #[test]
+    fn parses_propfind_multistatus() {
+        let base = "https://oc.example/dav/spaces/abc$123";
+        let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+        <D:multistatus xmlns:D="DAV:" xmlns:oc="http://owncloud.org/ns">
+          <D:response>
+            <D:href>/dav/spaces/abc$123/</D:href>
+            <D:propstat>
+              <D:prop>
+                <D:getetag>"root-etag"</D:getetag>
+                <D:resourcetype><D:collection/></D:resourcetype>
+                <oc:id>abc$123!root</oc:id>
+              </D:prop>
+              <D:status>HTTP/1.1 200 OK</D:status>
+            </D:propstat>
+          </D:response>
+          <D:response>
+            <D:href>/dav/spaces/abc$123/Notes/hello%20world.txt</D:href>
+            <D:propstat>
+              <D:prop>
+                <D:getetag>"file-etag"</D:getetag>
+                <D:getcontentlength>12</D:getcontentlength>
+                <D:getlastmodified>Wed, 16 Dec 2026 12:00:00 GMT</D:getlastmodified>
+                <D:resourcetype/>
+                <oc:id>abc$123!file1</oc:id>
+                <oc:checksums><oc:checksum>SHA1:2aae6c35c94fcfb415dbe95f408b9ce91ee846ed</oc:checksum></oc:checksums>
+              </D:prop>
+              <D:status>HTTP/1.1 200 OK</D:status>
+            </D:propstat>
+          </D:response>
+        </D:multistatus>"#;
+
+        let items = parse_propfind_xml(base, xml).unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].rel_path, "");
+        assert!(items[0].is_dir);
+        assert_eq!(items[0].etag, "root-etag");
+
+        assert_eq!(items[1].rel_path, "Notes/hello world.txt");
+        assert!(!items[1].is_dir);
+        assert_eq!(items[1].etag, "file-etag");
+        assert_eq!(items[1].size, 12);
+        assert_eq!(
+            items[1].sha1.as_deref(),
+            Some("2aae6c35c94fcfb415dbe95f408b9ce91ee846ed")
+        );
+    }
+}

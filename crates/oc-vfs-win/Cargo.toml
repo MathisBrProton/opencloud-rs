@@ -1,0 +1,19 @@
+[package]
+name = "oc-vfs-win"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+bytes.workspace = true
+oc-core = { path = "../oc-core" }
+oc-protocol = { path = "../oc-protocol" }
+reqwest.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true

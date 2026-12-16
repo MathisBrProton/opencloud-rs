@@ -1,0 +1,745 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use oc_protocol::auth::TokenManager;
+use oc_protocol::sse::{run_sse_loop, RemoteHint};
+use oc_protocol::tus::upload_tus;
+use oc_protocol::webdav::{delete, mkcol, propfind, sha1_file, upload_put, DavItem};
+use serde::{Deserialize, Serialize};
+use tokio::sync::{mpsc, watch, Notify, Semaphore};
+use tokio_util::sync::CancellationToken;
+
+use crate::backend::{LocalSyncBackend, SyncBackend};
+use crate::config::{AppConfig, SpaceSyncConfig};
+use crate::conflict::preserve_local_conflict;
+use crate::db::{SyncDb, SyncedItem};
+use crate::ignore::IgnoreRules;
+use crate::planner::{plan_3way, scan_local_tree, scan_remote_targeted, SyncAction};
+use crate::watcher::{spawn_space_watcher, CoalescedKind, EchoSuppressor, SettledEvent};
+use crate::Result;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EngineState {
+    Idle,
+    Syncing,
+    Paused,
+    Error,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EngineSnapshot {
+    pub state: EngineState,
+    pub sse_connected: bool,
+    pub active_transfers: usize,
+    pub total_synced_ops: u64,
+    pub conflict_count: usize,
+    pub last_sync_duration_ms: u64,
+    pub last_error: Option<String>,
+}
+
+impl Default for EngineSnapshot {
+    fn default() -> Self {
+        Self {
+            state: EngineState::Idle,
+            sse_connected: false,
+            active_transfers: 0,
+            total_synced_ops: 0,
+            conflict_count: 0,
+            last_sync_duration_ms: 0,
+            last_error: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SpaceSyncStats {
+    pub actions_executed: usize,
+    pub propfind_requests: usize,
+    pub skipped_unchanged: bool,
+}
+
+pub struct SyncEngine {
+    pub http: reqwest::Client,
+    pub config: AppConfig,
+    pub db: SyncDb,
+    pub tokens: TokenManager,
+    pub echo: EchoSuppressor,
+    pub backends: HashMap<String, Arc<dyn SyncBackend>>,
+    snapshot_tx: watch::Sender<EngineSnapshot>,
+    snapshot_rx: watch::Receiver<EngineSnapshot>,
+    manual_trigger: Arc<Notify>,
+}
+
+impl SyncEngine {
+    pub fn new(http: reqwest::Client, config: AppConfig, db: SyncDb, tokens: TokenManager) -> Self {
+        let echo = EchoSuppressor::default();
+        let default_backend: Arc<dyn SyncBackend> = Arc::new(LocalSyncBackend::new(echo.clone()));
+        let mut backends = HashMap::new();
+        for sp in &config.spaces {
+            backends.insert(sp.space_id.clone(), default_backend.clone());
+        }
+        let (snapshot_tx, snapshot_rx) = watch::channel(EngineSnapshot::default());
+        Self {
+            http,
+            config,
+            db,
+            tokens,
+            echo,
+            backends,
+            snapshot_tx,
+            snapshot_rx,
+            manual_trigger: Arc::new(Notify::new()),
+        }
+    }
+
+    pub fn set_space_backend(&mut self, space_id: &str, backend: Arc<dyn SyncBackend>) {
+        self.backends.insert(space_id.to_string(), backend);
+    }
+
+    pub fn subscribe_status(&self) -> watch::Receiver<EngineSnapshot> {
+        self.snapshot_rx.clone()
+    }
+
+    pub fn trigger_sync(&self) {
+        self.manual_trigger.notify_one();
+    }
+
+    /// Runs a single synchronization pass across all active spaces.
+    pub async fn sync_all_once(&self, force_full: bool) -> Result<Vec<SpaceSyncStats>> {
+        self.update_snapshot(|s| s.state = EngineState::Syncing);
+        let t0 = Instant::now();
+        let mut all_stats = Vec::new();
+
+        for sp in &self.config.spaces {
+            if sp.paused {
+                continue;
+            }
+            match self.sync_space(sp, force_full).await {
+                Ok(stats) => all_stats.push(stats),
+                Err(err) => {
+                    tracing::error!("sync failed for space '{}': {err}", sp.name);
+                    let msg = err.to_string();
+                    self.update_snapshot(|s| {
+                        s.state = EngineState::Error;
+                        s.last_error = Some(msg.clone());
+                    });
+                    return Err(err);
+                }
+            }
+        }
+
+        let elapsed = t0.elapsed().as_millis() as u64;
+        let conflicts = self.db.unresolved_conflict_count().unwrap_or(0);
+        let ops: u64 = all_stats.iter().map(|s| s.actions_executed as u64).sum();
+
+        self.update_snapshot(|s| {
+            s.state = EngineState::Idle;
+            s.last_sync_duration_ms = elapsed;
+            s.total_synced_ops += ops;
+            s.conflict_count = conflicts;
+            s.last_error = None;
+        });
+
+        Ok(all_stats)
+    }
+
+    /// Synchronizes one space using ETag-guided targeted WebDAV diff + 3-way reconciliation.
+    pub async fn sync_space(
+        &self,
+        space: &SpaceSyncConfig,
+        force_full: bool,
+    ) -> Result<SpaceSyncStats> {
+        if !space.local_path.exists() {
+            std::fs::create_dir_all(&space.local_path)?;
+        }
+
+        let ignore = IgnoreRules::load_for_root(&space.local_path);
+        let backend = self
+            .backends
+            .get(&space.space_id)
+            .cloned()
+            .unwrap_or_else(|| Arc::new(LocalSyncBackend::new(self.echo.clone())));
+
+        let token = self.tokens.access_token().await?;
+        let db_items = self.db.get_all_items(&space.space_id)?;
+        let cached_root_etag = self.db.get_space_root_etag(&space.space_id)?;
+
+        let remote_scan = scan_remote_targeted(
+            &self.http,
+            &token,
+            &space.dav_url,
+            cached_root_etag.as_deref(),
+            &db_items,
+            self.config.performance.max_concurrent_transfers,
+            force_full,
+        )
+        .await?;
+
+        let local_tree = scan_local_tree(&space.local_path, &ignore)?;
+
+        // Fast exit if neither remote root ETag nor local tree changed vs baseline.
+        let has_local_changes = local_tree.iter().any(|(rel, loc)| {
+            match db_items.get(rel) {
+                None => true,
+                Some(b) => {
+                    loc.is_dir != b.is_dir
+                        || (!loc.is_dir && (loc.size != b.local_size || loc.mtime_unix != b.local_mtime))
+                }
+            }
+        }) || db_items.keys().any(|k| !local_tree.contains_key(k));
+
+        if remote_scan.unchanged && !has_local_changes {
+            return Ok(SpaceSyncStats {
+                actions_executed: 0,
+                propfind_requests: remote_scan.propfind_requests,
+                skipped_unchanged: true,
+            });
+        }
+
+        let remote_map: HashMap<String, DavItem> = if remote_scan.unchanged {
+            // Reconstruct remote map from baseline since remote root ETag did not change.
+            db_items
+                .values()
+                .map(|b| {
+                    (
+                        b.rel_path.clone(),
+                        DavItem {
+                            rel_path: b.rel_path.clone(),
+                            is_dir: b.is_dir,
+                            etag: b.etag.clone(),
+                            size: b.local_size,
+                            mtime_unix: b.local_mtime,
+                            remote_id: b.remote_id.clone(),
+                            sha1: b.local_sha1.clone(),
+                            permissions: String::new(),
+                        },
+                    )
+                })
+                .collect()
+        } else {
+            remote_scan
+                .items
+                .into_iter()
+                .filter(|(p, _)| !ignore.is_ignored(p))
+                .collect()
+        };
+
+        // Ensure already-matching dirs created on both sides are recorded in baseline.
+        for (rel, loc) in &local_tree {
+            if loc.is_dir && !db_items.contains_key(rel) {
+                if let Some(rem) = remote_map.get(rel) {
+                    if rem.is_dir {
+                        self.db.upsert_item(&SyncedItem {
+                            space_id: space.space_id.clone(),
+                            rel_path: rel.clone(),
+                            is_dir: true,
+                            remote_id: rem.remote_id.clone(),
+                            etag: rem.etag.clone(),
+                            local_mtime: loc.mtime_unix,
+                            local_size: 0,
+                            local_sha1: None,
+                            sync_state: "synced".into(),
+                        })?;
+                    }
+                }
+            }
+        }
+
+        let actions = plan_3way(&space.local_path, &db_items, &local_tree, &remote_map).await?;
+        let action_count = actions.len();
+
+        self.execute_actions(space, backend, actions).await?;
+
+        // Refresh root ETag after our own mutations so the next check is a 1-request no-op.
+        let new_root = propfind(&self.http, &token, &space.dav_url, "", 0).await?;
+        if let Some(root_item) = new_root.first() {
+            if !root_item.etag.is_empty() {
+                self.db.set_space_root_etag(&space.space_id, &root_item.etag)?;
+            }
+        } else if !remote_scan.root_etag.is_empty() {
+            self.db
+                .set_space_root_etag(&space.space_id, &remote_scan.root_etag)?;
+        }
+
+        Ok(SpaceSyncStats {
+            actions_executed: action_count,
+            propfind_requests: remote_scan.propfind_requests,
+            skipped_unchanged: false,
+        })
+    }
+
+    async fn execute_actions(
+        &self,
+        space: &SpaceSyncConfig,
+        backend: Arc<dyn SyncBackend>,
+        actions: Vec<SyncAction>,
+    ) -> Result<()> {
+        let mut dir_creates = Vec::new();
+        let mut transfers = Vec::new();
+        let mut deletes = Vec::new();
+
+        for a in actions {
+            match a {
+                SyncAction::CreateLocalDir { .. } | SyncAction::CreateRemoteDir { .. } => {
+                    dir_creates.push(a);
+                }
+                SyncAction::DeleteLocal { .. } | SyncAction::DeleteRemote { .. } => {
+                    deletes.push(a);
+                }
+                _ => transfers.push(a),
+            }
+        }
+
+        // Phase 1: Directories sequentially in topological shallowest-first order.
+        for a in dir_creates {
+            self.execute_single_action(space, &backend, a).await?;
+        }
+
+        // Phase 2: File transfers concurrently up to `max_concurrent_transfers`.
+        let sem = Arc::new(Semaphore::new(
+            self.config.performance.max_concurrent_transfers.max(1),
+        ));
+        let mut handles = Vec::with_capacity(transfers.len());
+        for a in transfers {
+            let permit = sem.clone().acquire_owned().await.expect("semaphore closed");
+            let sp = space.clone();
+            let bk = backend.clone();
+            let http = self.http.clone();
+            let db = self.db.clone();
+            let echo = self.echo.clone();
+            let tokens = self.tokens.clone();
+            let tus_thresh = self.config.performance.tus_threshold_bytes;
+            handles.push(tokio::spawn(async move {
+                let _permit = permit;
+                execute_action_detached(&http, &db, &echo, &tokens, &sp, &bk, tus_thresh, a).await
+            }));
+        }
+        for h in handles {
+            h.await.expect("transfer task panicked")?;
+        }
+
+        // Phase 3: Deletes deepest-first.
+        for a in deletes {
+            self.execute_single_action(space, &backend, a).await?;
+        }
+
+        Ok(())
+    }
+
+    async fn execute_single_action(
+        &self,
+        space: &SpaceSyncConfig,
+        backend: &Arc<dyn SyncBackend>,
+        action: SyncAction,
+    ) -> Result<()> {
+        execute_action_detached(
+            &self.http,
+            &self.db,
+            &self.echo,
+            &self.tokens,
+            space,
+            backend,
+            self.config.performance.tus_threshold_bytes,
+            action,
+        )
+        .await
+    }
+
+    /// Executes a fast-path targeted local event batch without scanning the entire tree.
+    pub async fn handle_local_events(
+        &self,
+        space: &SpaceSyncConfig,
+        events: Vec<SettledEvent>,
+    ) -> Result<()> {
+        let token = self.tokens.access_token().await?;
+        let backend = self
+            .backends
+            .get(&space.space_id)
+            .cloned()
+            .unwrap_or_else(|| Arc::new(LocalSyncBackend::new(self.echo.clone())));
+
+        let mut actions = Vec::new();
+        let baseline = self.db.get_all_items(&space.space_id)?;
+
+        for ev in events {
+            match ev.kind {
+                CoalescedKind::Upsert => {
+                    let meta = backend.local_meta(&space.local_path, &ev.rel_path).await?;
+                    let Some(meta) = meta else { continue };
+                    if meta.is_dir {
+                        if !baseline.contains_key(&ev.rel_path) {
+                            actions.push(SyncAction::CreateRemoteDir {
+                                rel_path: ev.rel_path,
+                            });
+                        }
+                    } else {
+                        let base_etag = baseline.get(&ev.rel_path).map(|b| b.etag.clone());
+                        actions.push(SyncAction::UploadFile {
+                            rel_path: ev.rel_path,
+                            baseline_etag: base_etag,
+                        });
+                    }
+                }
+                CoalescedKind::Delete => {
+                    if baseline.contains_key(&ev.rel_path) {
+                        actions.push(SyncAction::DeleteRemote {
+                            rel_path: ev.rel_path,
+                        });
+                    }
+                }
+            }
+        }
+
+        if !actions.is_empty() {
+            let count = actions.len();
+            self.execute_actions(space, backend, actions).await?;
+            let new_root = propfind(&self.http, &token, &space.dav_url, "", 0).await?;
+            if let Some(root_item) = new_root.first() {
+                if !root_item.etag.is_empty() {
+                    self.db.set_space_root_etag(&space.space_id, &root_item.etag)?;
+                }
+            }
+            self.update_snapshot(|s| s.total_synced_ops += count as u64);
+        }
+        Ok(())
+    }
+
+    /// Runs the continuous real-time daemon: SSE push stream + OS FS watchers + fallback poll.
+    pub async fn run_forever(&self, cancel: CancellationToken) -> Result<()> {
+        // Initial sync pass on startup.
+        if let Err(err) = self.sync_all_once(false).await {
+            tracing::warn!("initial sync pass failed: {err}");
+        }
+
+        let (sse_hint_tx, mut sse_hint_rx) = mpsc::channel::<RemoteHint>(256);
+        let (sse_status_tx, mut sse_status_rx) = watch::channel(false);
+
+        if let Some(account) = &self.config.account {
+            let http = self.http.clone();
+            let url = account.server_url.clone();
+            let tokens = self.tokens.clone();
+            let c = cancel.clone();
+            tokio::spawn(async move {
+                run_sse_loop(http, url, tokens, sse_hint_tx, sse_status_tx, c).await;
+            });
+        }
+
+        // Start native FS watchers for all active spaces.
+        let (local_tx, mut local_rx) = mpsc::channel::<(String, Vec<SettledEvent>)>(256);
+        let mut _watchers = Vec::new();
+        for sp in &self.config.spaces {
+            if sp.paused {
+                continue;
+            }
+            if !sp.local_path.exists() {
+                std::fs::create_dir_all(&sp.local_path)?;
+            }
+            let ignore = IgnoreRules::load_for_root(&sp.local_path);
+            let (sp_tx, mut sp_rx) = mpsc::channel::<Vec<SettledEvent>>(128);
+            let w = spawn_space_watcher(
+                sp.local_path.clone(),
+                ignore,
+                self.echo.clone(),
+                Duration::from_millis(self.config.performance.debounce_ms),
+                sp_tx,
+            )?;
+            _watchers.push(w);
+
+            let sp_id = sp.space_id.clone();
+            let agg_tx = local_tx.clone();
+            tokio::spawn(async move {
+                while let Some(batch) = sp_rx.recv().await {
+                    if agg_tx.send((sp_id.clone(), batch)).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+
+        let poll_dur = Duration::from_secs(self.config.performance.fallback_poll_secs.max(15));
+        let mut fallback_tick = tokio::time::interval(poll_dur);
+        fallback_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => {
+                    tracing::info!("sync engine shutting down");
+                    return Ok(());
+                }
+                Ok(()) = sse_status_rx.changed() => {
+                    let connected = *sse_status_rx.borrow();
+                    self.update_snapshot(|s| s.sse_connected = connected);
+                }
+                Some(hint) = sse_hint_rx.recv() => {
+                    // Micro-coalesce bursts of SSE events over 40ms, then sync immediately.
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    let mut target_spaces = Vec::new();
+                    if let Some(sid) = hint.space_id {
+                        target_spaces.push(sid);
+                    }
+                    while let Ok(more) = sse_hint_rx.try_recv() {
+                        if let Some(sid) = more.space_id {
+                            target_spaces.push(sid);
+                        }
+                    }
+
+                    if target_spaces.is_empty() {
+                        let _ = self.sync_all_once(false).await;
+                    } else {
+                        for sp in &self.config.spaces {
+                            if !sp.paused && target_spaces.iter().any(|id| id == &sp.space_id) {
+                                let _ = self.sync_space(sp, false).await;
+                            }
+                        }
+                    }
+                }
+                Some((space_id, batch)) = local_rx.recv() => {
+                    if let Some(sp) = self.config.spaces.iter().find(|s| s.space_id == space_id) {
+                        if let Err(err) = self.handle_local_events(sp, batch).await {
+                            tracing::warn!("local event sync error: {err}");
+                        }
+                    }
+                }
+                _ = self.manual_trigger.notified() => {
+                    let _ = self.sync_all_once(false).await;
+                }
+                _ = fallback_tick.tick() => {
+                    let _ = self.sync_all_once(false).await;
+                }
+            }
+        }
+    }
+
+    fn update_snapshot(&self, f: impl FnOnce(&mut EngineSnapshot)) {
+        let mut cur = self.snapshot_rx.borrow().clone();
+        f(&mut cur);
+        let _ = self.snapshot_tx.send(cur);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_action_detached(
+    http: &reqwest::Client,
+    db: &SyncDb,
+    echo: &EchoSuppressor,
+    tokens: &TokenManager,
+    space: &SpaceSyncConfig,
+    backend: &Arc<dyn SyncBackend>,
+    tus_threshold_bytes: u64,
+    action: SyncAction,
+) -> Result<()> {
+    let token = tokens.access_token().await?;
+
+    match action {
+        SyncAction::CreateLocalDir { rel_path, item } => {
+            backend.ensure_dir(&space.local_path, &rel_path).await?;
+            let meta = backend.local_meta(&space.local_path, &rel_path).await?;
+            db.upsert_item(&SyncedItem {
+                space_id: space.space_id.clone(),
+                rel_path,
+                is_dir: true,
+                remote_id: item.remote_id,
+                etag: item.etag,
+                local_mtime: meta.map(|m| m.mtime_unix).unwrap_or(item.mtime_unix),
+                local_size: 0,
+                local_sha1: None,
+                sync_state: "synced".into(),
+            })?;
+        }
+        SyncAction::CreateRemoteDir { rel_path } => {
+            mkcol(http, &token, &space.dav_url, &rel_path).await?;
+            let info = propfind(http, &token, &space.dav_url, &rel_path, 0).await?;
+            let (etag, remote_id) = info
+                .first()
+                .map(|i| (i.etag.clone(), i.remote_id.clone()))
+                .unwrap_or_default();
+            let meta = backend.local_meta(&space.local_path, &rel_path).await?;
+            db.upsert_item(&SyncedItem {
+                space_id: space.space_id.clone(),
+                rel_path,
+                is_dir: true,
+                remote_id,
+                etag,
+                local_mtime: meta.map(|m| m.mtime_unix).unwrap_or(0),
+                local_size: 0,
+                local_sha1: None,
+                sync_state: "synced".into(),
+            })?;
+        }
+        SyncAction::DownloadFile { item } => {
+            let (sha1, mtime) = backend
+                .download_item(http, &token, &space.dav_url, &space.local_path, &item)
+                .await?;
+            db.upsert_item(&SyncedItem {
+                space_id: space.space_id.clone(),
+                rel_path: item.rel_path,
+                is_dir: false,
+                remote_id: item.remote_id,
+                etag: item.etag,
+                local_mtime: mtime,
+                local_size: item.size,
+                local_sha1: sha1,
+                sync_state: "synced".into(),
+            })?;
+        }
+        SyncAction::UploadFile {
+            rel_path,
+            baseline_etag,
+        } => {
+            let full_path = space
+                .local_path
+                .join(rel_path.replace('/', std::path::MAIN_SEPARATOR_STR));
+            if !full_path.exists() {
+                return Ok(());
+            }
+            let meta = tokio::fs::metadata(&full_path).await?;
+            let size = meta.len();
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or_else(|| chrono::Utc::now().timestamp());
+            let sha1 = sha1_file(&full_path).await?;
+
+            // Ensure parent directories exist remotely if uploading a nested path via fast-path.
+            if let Some((parent, _)) = rel_path.rsplit_once('/') {
+                let mut acc = String::new();
+                for seg in parent.split('/') {
+                    if !acc.is_empty() {
+                        acc.push('/');
+                    }
+                    acc.push_str(seg);
+                    let _ = mkcol(http, &token, &space.dav_url, &acc).await;
+                }
+            }
+
+            let upload_res = if size > tus_threshold_bytes {
+                upload_tus(
+                    http,
+                    &token,
+                    &space.dav_url,
+                    &rel_path,
+                    &full_path,
+                    mtime,
+                    Some(&sha1),
+                    tus_threshold_bytes,
+                )
+                .await
+            } else {
+                upload_put(
+                    http,
+                    &token,
+                    &space.dav_url,
+                    &rel_path,
+                    &full_path,
+                    mtime,
+                    Some(&sha1),
+                    baseline_etag.as_deref(),
+                )
+                .await
+            };
+
+            match upload_res {
+                Ok(maybe_etag) => {
+                    let (etag, remote_id) = match maybe_etag {
+                        Some(e) if !e.is_empty() => (e, String::new()),
+                        _ => propfind(http, &token, &space.dav_url, &rel_path, 0)
+                            .await
+                            .ok()
+                            .and_then(|v| {
+                                v.into_iter()
+                                    .next()
+                                    .map(|i| (i.etag, i.remote_id))
+                            })
+                            .unwrap_or_default(),
+                    };
+                    db.upsert_item(&SyncedItem {
+                        space_id: space.space_id.clone(),
+                        rel_path,
+                        is_dir: false,
+                        remote_id,
+                        etag,
+                        local_mtime: mtime,
+                        local_size: size,
+                        local_sha1: Some(sha1),
+                        sync_state: "synced".into(),
+                    })?;
+                }
+                Err(oc_protocol::ProtocolError::PreconditionFailed { .. }) => {
+                    // Remote changed concurrently! Preserve local conflict copy and download remote.
+                    let remote_items = propfind(http, &token, &space.dav_url, &rel_path, 0).await?;
+                    if let Some(remote_item) = remote_items.into_iter().next() {
+                        preserve_local_conflict(
+                            db,
+                            echo,
+                            &space.space_id,
+                            &space.local_path,
+                            &rel_path,
+                            "412 If-Match precondition failed during upload",
+                        )
+                        .await?;
+                        let (dl_sha1, dl_mtime) = backend
+                            .download_item(
+                                http,
+                                &token,
+                                &space.dav_url,
+                                &space.local_path,
+                                &remote_item,
+                            )
+                            .await?;
+                        db.upsert_item(&SyncedItem {
+                            space_id: space.space_id.clone(),
+                            rel_path: remote_item.rel_path,
+                            is_dir: false,
+                            remote_id: remote_item.remote_id,
+                            etag: remote_item.etag,
+                            local_mtime: dl_mtime,
+                            local_size: remote_item.size,
+                            local_sha1: dl_sha1,
+                            sync_state: "synced".into(),
+                        })?;
+                    }
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        SyncAction::DeleteLocal { rel_path } => {
+            backend.delete_local(&space.local_path, &rel_path).await?;
+            db.delete_subtree(&space.space_id, &rel_path)?;
+        }
+        SyncAction::DeleteRemote { rel_path } => {
+            delete(http, &token, &space.dav_url, &rel_path).await?;
+            db.delete_subtree(&space.space_id, &rel_path)?;
+        }
+        SyncAction::ResolveConflict { item, reason } => {
+            preserve_local_conflict(
+                db,
+                echo,
+                &space.space_id,
+                &space.local_path,
+                &item.rel_path,
+                &reason,
+            )
+            .await?;
+            let (sha1, mtime) = backend
+                .download_item(http, &token, &space.dav_url, &space.local_path, &item)
+                .await?;
+            db.upsert_item(&SyncedItem {
+                space_id: space.space_id.clone(),
+                rel_path: item.rel_path,
+                is_dir: false,
+                remote_id: item.remote_id,
+                etag: item.etag,
+                local_mtime: mtime,
+                local_size: item.size,
+                local_sha1: sha1,
+                sync_state: "synced".into(),
+            })?;
+        }
+    }
+
+    Ok(())
+}
