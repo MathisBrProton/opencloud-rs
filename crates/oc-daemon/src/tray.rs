@@ -53,11 +53,16 @@ pub fn spawn_tray_thread(runtime: Arc<DaemonRuntime>) {
             let tid = unsafe { GetCurrentThreadId() };
             tray_tid.store(tid, Ordering::Relaxed);
 
-            // Wake Win32 loop whenever tray or menu events fire.
-            TrayIconEvent::set_event_handler(Some(move |_ev| {
+            let (tray_tx, tray_rx) = std::sync::mpsc::channel::<TrayIconEvent>();
+            let (menu_tx, menu_rx) = std::sync::mpsc::channel::<MenuEvent>();
+
+            // Forward events to our channels AND wake the Win32 loop immediately.
+            TrayIconEvent::set_event_handler(Some(move |ev| {
+                let _ = tray_tx.send(ev);
                 unsafe { let _ = PostThreadMessageW(tid, WM_WAKEUP, WPARAM(0), LPARAM(0)); }
             }));
-            MenuEvent::set_event_handler(Some(move |_ev| {
+            MenuEvent::set_event_handler(Some(move |ev| {
+                let _ = menu_tx.send(ev);
                 unsafe { let _ = PostThreadMessageW(tid, WM_WAKEUP, WPARAM(0), LPARAM(0)); }
             }));
 
@@ -104,19 +109,23 @@ pub fn spawn_tray_thread(runtime: Arc<DaemonRuntime>) {
                 }
             };
 
-            let menu_rx = MenuEvent::receiver();
-            let tray_rx = TrayIconEvent::receiver();
             let mut msg = MSG::default();
 
             loop {
                 while let Ok(ev) = tray_rx.try_recv() {
-                    if let TrayIconEvent::Click {
-                        button: MouseButton::Left,
-                        button_state: MouseButtonState::Up,
-                        ..
-                    } = ev
-                    {
-                        crate::runtime::spawn_ui_window();
+                    match ev {
+                        TrayIconEvent::Click {
+                            button: MouseButton::Left,
+                            button_state: MouseButtonState::Up,
+                            ..
+                        }
+                        | TrayIconEvent::DoubleClick {
+                            button: MouseButton::Left,
+                            ..
+                        } => {
+                            crate::runtime::spawn_ui_window();
+                        }
+                        _ => {}
                     }
                 }
 
