@@ -210,6 +210,9 @@ impl OpenCloudApp {
                             self.send_daemon_fire_and_forget(IpcRequest::ReloadConfig);
                             self.banner_msg = Some((msg, false));
                             self.fetch_remote_spaces();
+                            if self.config.spaces.is_empty() {
+                                self.tab = Tab::Spaces;
+                            }
                         }
                         Err(e) => self.banner_msg = Some((format!("Échec connexion : {e}"), true)),
                     }

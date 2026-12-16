@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -311,15 +311,57 @@ async fn await_loopback_code(listener: TcpListener, expected_state: &str) -> Res
         .map_err(|_| ProtocolError::Oidc("login timed out after 180s".to_string()))?
 }
 
-/// Persists token sets securely in the OS keyring (Windows Credential Manager / macOS Keychain / Secret Service).
+const KEYRING_CHUNK_CHARS: usize = 900;
+
+fn encode_token_chunks(tokens: &TokenSet) -> Result<Vec<String>> {
+    let json = serde_json::to_string(tokens)?;
+    let b64 = STANDARD.encode(json.as_bytes());
+    let chunks = b64
+        .as_bytes()
+        .chunks(KEYRING_CHUNK_CHARS)
+        .map(|c| String::from_utf8(c.to_vec()).expect("base64 is valid ASCII"))
+        .collect();
+    Ok(chunks)
+}
+
+fn decode_token_chunks(chunks: &[String]) -> Result<TokenSet> {
+    let joined: String = chunks.concat();
+    let json_bytes = STANDARD
+        .decode(joined.as_bytes())
+        .map_err(|e| ProtocolError::Keyring(format!("invalid base64 token chunks: {e}")))?;
+    let tokens: TokenSet = serde_json::from_slice(&json_bytes)?;
+    Ok(tokens)
+}
+
+/// Persists token sets securely in the OS keyring, chunked to stay well under
+/// Windows Credential Manager's 2560-byte (`CRED_MAX_CREDENTIAL_BLOB_SIZE`) limit.
 pub fn save_tokens_to_keyring(server_url: &str, tokens: &TokenSet) -> Result<()> {
     let key = normalize_server_url(server_url)?;
-    let entry =
+    let chunks = encode_token_chunks(tokens)?;
+
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let part_key = format!("{key}#part{idx}");
+        let entry = keyring::Entry::new(KEYRING_SERVICE, &part_key)
+            .map_err(|e| ProtocolError::Keyring(e.to_string()))?;
+        entry
+            .set_password(chunk)
+            .map_err(|e| ProtocolError::Keyring(e.to_string()))?;
+    }
+
+    let manifest = format!("v2:{}", chunks.len());
+    let manifest_entry =
         keyring::Entry::new(KEYRING_SERVICE, &key).map_err(|e| ProtocolError::Keyring(e.to_string()))?;
-    let json = serde_json::to_string(tokens)?;
-    entry
-        .set_password(&json)
+    manifest_entry
+        .set_password(&manifest)
         .map_err(|e| ProtocolError::Keyring(e.to_string()))?;
+
+    // Best-effort cleanup of any stale trailing chunks from a previous longer token.
+    for idx in chunks.len()..(chunks.len() + 4) {
+        let part_key = format!("{key}#part{idx}");
+        if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, &part_key) {
+            let _ = entry.delete_credential();
+        }
+    }
     Ok(())
 }
 
@@ -327,10 +369,29 @@ pub fn load_tokens_from_keyring(server_url: &str) -> Result<TokenSet> {
     let key = normalize_server_url(server_url)?;
     let entry =
         keyring::Entry::new(KEYRING_SERVICE, &key).map_err(|e| ProtocolError::Keyring(e.to_string()))?;
-    let json = entry
+    let raw = entry
         .get_password()
         .map_err(|e| ProtocolError::Keyring(e.to_string()))?;
-    let tokens: TokenSet = serde_json::from_str(&json)?;
+
+    if let Some(count_str) = raw.strip_prefix("v2:") {
+        let count: usize = count_str
+            .trim()
+            .parse()
+            .map_err(|_| ProtocolError::Keyring("corrupt v2 token manifest".into()))?;
+        let mut chunks = Vec::with_capacity(count);
+        for idx in 0..count {
+            let part_key = format!("{key}#part{idx}");
+            let part_entry = keyring::Entry::new(KEYRING_SERVICE, &part_key)
+                .map_err(|e| ProtocolError::Keyring(e.to_string()))?;
+            let part = part_entry
+                .get_password()
+                .map_err(|e| ProtocolError::Keyring(e.to_string()))?;
+            chunks.push(part);
+        }
+        return decode_token_chunks(&chunks);
+    }
+
+    let tokens: TokenSet = serde_json::from_str(&raw)?;
     Ok(tokens)
 }
 
@@ -459,5 +520,27 @@ mod tests {
         assert!(!pkce.verifier.is_empty());
         assert!(!pkce.challenge.contains('='));
         assert_ne!(pkce.verifier, pkce.challenge);
+    }
+
+    #[test]
+    fn chunks_and_reassembles_large_jwt_tokens_under_windows_limit() {
+        let large = TokenSet {
+            access_token: "a".repeat(3000),
+            refresh_token: Some("r".repeat(3000)),
+            expires_at_unix: 1_800_000_000,
+            token_endpoint: "https://cloud.example.org/konnect/v1/token".into(),
+            client_id: "OpenCloudDesktop".into(),
+        };
+        let chunks = encode_token_chunks(&large).unwrap();
+        assert!(chunks.len() > 4);
+        for c in &chunks {
+            assert!(c.len() <= KEYRING_CHUNK_CHARS);
+            // Each ASCII char is 2 UTF-16 bytes; 900 * 2 = 1800 <= 2560
+            assert!(c.len() * 2 <= 2560);
+        }
+        let decoded = decode_token_chunks(&chunks).unwrap();
+        assert_eq!(decoded.access_token, large.access_token);
+        assert_eq!(decoded.refresh_token, large.refresh_token);
+        assert_eq!(decoded.expires_at_unix, large.expires_at_unix);
     }
 }
