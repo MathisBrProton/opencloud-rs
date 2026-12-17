@@ -282,3 +282,26 @@ async fn vfs_always_keep_and_free_up_space() {
     assert_eq!(remote.get("modifie.txt").await.unwrap(), b"modification locale");
     v.settle().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs the OpenCloud test server: testenv/run-tests.ps1"]
+async fn vfs_registration_shows_the_app_name_and_logo_and_is_updated_in_place() {
+    let remote = Remote::new_space("vfs-reg").await;
+    remote.put("a.txt", b"toujours lisible").await;
+    let v = VfsClient::new(&remote);
+    v.settle().await;
+    let icon = format!("{},0", std::env::current_exe().unwrap().display());
+    assert_eq!(
+        oc_vfs_win::registration_info(&remote.space_id),
+        (Some("OpenCloud RS - test".into()), Some(icon.clone()))
+    );
+
+    // Registered again (new version, new name): updated in place, placeholders still open.
+    oc_vfs_win::register_sync_root(&v.root, &remote.space_id, "OpenCloud RS - renomme").unwrap();
+    assert_eq!(
+        oc_vfs_win::registration_info(&remote.space_id),
+        (Some("OpenCloud RS - renomme".into()), Some(icon))
+    );
+    assert_eq!(external_read(&v.path("a.txt"), None).await, b"toujours lisible");
+    assert_eq!(v.sync().await, 0);
+}

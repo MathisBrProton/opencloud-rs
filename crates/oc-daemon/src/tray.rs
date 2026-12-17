@@ -83,10 +83,11 @@ pub fn spawn_tray_thread(runtime: Arc<DaemonRuntime>) -> TrayHandle {
                 unsafe { let _ = PostThreadMessageW(tid, WM_WAKEUP, WPARAM(0), LPARAM(0)); }
             }));
 
-            let icon_idle = build_badge_icon([13, 110, 253]);    // OpenCloud Blue
-            let icon_sync = build_badge_icon([6, 182, 212]);     // Cyan
-            let icon_paused = build_badge_icon([245, 158, 11]);  // Amber
-            let icon_error = build_badge_icon([239, 68, 68]);    // Red
+            // The app logo, with a state badge (assets/, built by scripts/make-icons.py).
+            let icon_idle = logo_icon(include_bytes!("../../../assets/tray-idle-32.rgba"));
+            let icon_sync = logo_icon(include_bytes!("../../../assets/tray-sync-32.rgba"));
+            let icon_paused = logo_icon(include_bytes!("../../../assets/tray-paused-32.rgba"));
+            let icon_error = logo_icon(include_bytes!("../../../assets/tray-error-32.rgba"));
 
             let menu = Menu::new();
             let item_open_ui = MenuItem::new("Ouvrir OpenCloud RS", true, None);
@@ -240,32 +241,8 @@ pub fn spawn_tray_thread(runtime: Arc<DaemonRuntime>) -> TrayHandle {
 }
 
 #[cfg(windows)]
-fn build_badge_icon(rgb: [u8; 3]) -> tray_icon::Icon {
-    const W: u32 = 16;
-    const H: u32 = 16;
-    let mut rgba = vec![0u8; (W * H * 4) as usize];
-    for y in 0..H {
-        for x in 0..W {
-            let idx = ((y * W + x) * 4) as usize;
-            let dx = x as f32 - 7.5;
-            let dy = y as f32 - 7.5;
-            let dist = (dx * dx + dy * dy).sqrt();
-            if dist <= 6.8 {
-                if (dist - 3.6).abs() <= 1.0 {
-                    rgba[idx] = 255;
-                    rgba[idx + 1] = 255;
-                    rgba[idx + 2] = 255;
-                    rgba[idx + 3] = 255;
-                } else {
-                    rgba[idx] = rgb[0];
-                    rgba[idx + 1] = rgb[1];
-                    rgba[idx + 2] = rgb[2];
-                    rgba[idx + 3] = 255;
-                }
-            }
-        }
-    }
-    tray_icon::Icon::from_rgba(rgba, W, H).expect("valid 16x16 icon")
+fn logo_icon(rgba: &[u8]) -> tray_icon::Icon {
+    tray_icon::Icon::from_rgba(rgba.to_vec(), 32, 32).expect("valid 32x32 icon")
 }
 
 #[cfg(not(windows))]

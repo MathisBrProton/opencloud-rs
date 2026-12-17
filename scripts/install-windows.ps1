@@ -1,6 +1,7 @@
 ﻿param(
     [switch]$AddToPath,
-    [switch]$Launch
+    [switch]$Launch,
+    [switch]$NoAutostart
 )
 
 $ErrorActionPreference = "Stop"
@@ -72,7 +73,36 @@ $shortcut = $wsh.CreateShortcut($shortcutPath)
 $shortcut.TargetPath = Join-Path $installDir "opencloud-rs-app.exe"
 $shortcut.WorkingDirectory = $installDir
 $shortcut.Description = "OpenCloud RS — Client de synchronisation natif Rust"
+$shortcut.IconLocation = (Join-Path $installDir "opencloud-rs-app.exe") + ",0"
 $shortcut.Save()
+
+# Désinstalleur, et entrée dans Paramètres > Applications > Applications installées.
+$uninstaller = Join-Path $installDir "uninstall.ps1"
+Copy-Item -Force -Path (Join-Path $PSScriptRoot "uninstall-windows.ps1") -Destination $uninstaller
+$appExe = Join-Path $installDir "opencloud-rs-app.exe"
+$sizeKb = [int]((Get-ChildItem $installDir -File | Measure-Object Length -Sum).Sum / 1KB)
+$uninstallKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\OpenCloudRS"
+New-Item -Path $uninstallKey -Force | Out-Null
+$ps = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
+$entries = @{
+    DisplayName          = "OpenCloud RS"
+    DisplayIcon          = "$appExe,0"
+    DisplayVersion       = (Get-Item $appExe).VersionInfo.ProductVersion
+    Publisher            = "OpenCloud RS"
+    Comments             = "Client de synchronisation natif pour OpenCloud (non officiel)"
+    InstallLocation      = $installDir
+    InstallDate          = (Get-Date -Format "yyyyMMdd")
+    UninstallString      = "`"$ps`" -NoProfile -ExecutionPolicy Bypass -File `"$uninstaller`""
+    QuietUninstallString = "`"$ps`" -NoProfile -ExecutionPolicy Bypass -File `"$uninstaller`" -Quiet"
+}
+foreach ($k in $entries.Keys) { Set-ItemProperty -Path $uninstallKey -Name $k -Value $entries[$k] }
+foreach ($k in @("NoModify", "NoRepair")) { Set-ItemProperty -Path $uninstallKey -Name $k -Value 1 -Type DWord }
+Set-ItemProperty -Path $uninstallKey -Name "EstimatedSize" -Value $sizeKb -Type DWord
+
+# Démarrage avec Windows, comme tout client de synchronisation (sauf -NoAutostart).
+if (-not $NoAutostart) {
+    & (Join-Path $installDir "opencloud-rs.exe") autostart enable | Out-Null
+}
 
 if ($AddToPath) {
     $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
@@ -86,6 +116,7 @@ if ($AddToPath) {
 
 Write-Host "Installé dans : $installDir"
 Write-Host "Raccourci Menu Démarrer : $shortcutPath"
+Write-Host "Désinstallation : Paramètres > Applications > Applications installées > OpenCloud RS"
 Write-Host "Tu peux maintenant lancer 'OpenCloud RS' depuis le Menu Démarrer."
 
 if ($Launch) {

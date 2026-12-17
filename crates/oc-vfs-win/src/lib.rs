@@ -91,6 +91,64 @@ mod win_impl {
         }
     }
 
+    /// Icon of the cloud folder in the Explorer: the logo embedded in the running executable.
+    fn sync_root_icon() -> String {
+        std::env::current_exe()
+            .map(|p| format!("{},0", p.display()))
+            .unwrap_or_else(|_| "shell32.dll,-16763".into())
+    }
+
+    /// A value of the registration Windows keeps for one of our cloud folders (None: unknown or
+    /// not ours).
+    fn registered_value(provider_id: &str, name: &str) -> Option<String> {
+        use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_NOEXPAND, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ};
+        let key = HSTRING::from(format!(
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager\{}",
+            sync_root_id(provider_id)
+        ));
+        let value = HSTRING::from(name);
+        let mut buf = [0u16; 1024];
+        let mut len = std::mem::size_of_val(&buf) as u32;
+        // SAFETY: valid strings and a buffer of `len` bytes for the duration of the call.
+        let res = unsafe {
+            RegGetValueW(
+                HKEY_LOCAL_MACHINE,
+                &key,
+                &value,
+                RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND,
+                None,
+                Some(buf.as_mut_ptr() as *mut c_void),
+                Some(&mut len),
+            )
+        };
+        if res.is_err() {
+            return None;
+        }
+        let chars = (len as usize / 2).saturating_sub(1).min(buf.len());
+        Some(String::from_utf16_lossy(&buf[..chars]))
+    }
+
+    /// Name and icon Windows shows for one of our cloud folders (tests, diagnostics).
+    pub fn registration_info(provider_id: &str) -> (Option<String>, Option<String>) {
+        (
+            registered_value(provider_id, "DisplayNameResource"),
+            registered_value(provider_id, "IconResource"),
+        )
+    }
+
+    /// Whether one of our cloud folders is registered without the current name and icon (older
+    /// version, or registered by the CfRegisterSyncRoot fallback): it is then updated.
+    fn registration_outdated(provider_id: &str, display_name: &str) -> bool {
+        // Ours only: the registration key exists under our id.
+        let Some(icon) = registered_value(provider_id, "IconResource").or_else(|| {
+            registered_value(provider_id, "DisplayNameResource").map(|_| String::new())
+        }) else {
+            return false;
+        };
+        icon != sync_root_icon()
+            || registered_value(provider_id, "DisplayNameResource").as_deref() != Some(display_name)
+    }
+
     fn try_register_winrt(abs_root: &Path, provider_id: &str, display_name: &str) -> Result<()> {
         let _com = ComScope::new();
         let path_str = abs_root.to_string_lossy().to_string();
@@ -102,10 +160,11 @@ mod win_impl {
             .cast()
             .map_err(|e| CoreError::Vfs(format!("cast IStorageFolder: {e}")))?;
 
-        // Never overwrite an existing SyncRoot (e.g. OpenCloud Desktop's own registration).
+        // Never overwrite an existing SyncRoot (e.g. OpenCloud Desktop's own registration); ours
+        // is registered again with the same id, which updates its name and icon in place.
         if let Ok(existing) = StorageProviderSyncRootManager::GetSyncRootInformationForFolder(&ifolder) {
             if let Ok(existing_id) = existing.Id() {
-                if !existing_id.is_empty() {
+                if !existing_id.is_empty() && existing_id != sync_root_id(provider_id) {
                     tracing::info!("SyncRoot already registered ({}), reusing transparently", existing_id);
                     return Ok(());
                 }
@@ -121,7 +180,7 @@ mod win_impl {
             .map_err(|e| CoreError::Vfs(e.to_string()))?;
         info.SetDisplayNameResource(&HSTRING::from(display_name))
             .map_err(|e| CoreError::Vfs(e.to_string()))?;
-        info.SetIconResource(&HSTRING::from("shell32.dll,-16763"))
+        info.SetIconResource(&HSTRING::from(sync_root_icon()))
             .map_err(|e| CoreError::Vfs(e.to_string()))?;
         info.SetHydrationPolicy(StorageProviderHydrationPolicy::Full)
             .map_err(|e| CoreError::Vfs(e.to_string()))?;
@@ -193,6 +252,12 @@ mod win_impl {
 
         // Fast pure-Win32 check: avoids loading 30+ MB of WinRT DLLs when reusing an existing SyncRoot.
         if is_already_sync_root_win32(&clean_str) {
+            if registration_outdated(provider_id, display_name) {
+                match try_register_winrt(&clean_str, provider_id, display_name) {
+                    Ok(()) => tracing::info!("cloud folder registration updated (name, icon): {}", clean_str.display()),
+                    Err(e) => tracing::warn!("cloud folder registration not updated: {e}"),
+                }
+            }
             return Ok(());
         }
 
@@ -274,8 +339,12 @@ mod win_impl {
             if let Ok(folder) = op.get() {
                 if let Ok(ifolder) = folder.cast::<windows::Storage::IStorageFolder>() {
                     if let Ok(info) = StorageProviderSyncRootManager::GetSyncRootInformationForFolder(&ifolder) {
-                        if let Ok(id) = info.Id() {
-                            let _ = StorageProviderSyncRootManager::Unregister(&id);
+                        // Only ours: never another client's registration (OpenCloud Desktop's).
+                        match info.Id() {
+                            Ok(id) if id.to_string().starts_with("OpenCloudRS!") => {
+                                let _ = StorageProviderSyncRootManager::Unregister(&id);
+                            }
+                            _ => return Ok(()),
                         }
                     }
                 }
@@ -1193,7 +1262,8 @@ fn ready_to_send(buffered: usize, threshold: usize) -> usize {
 #[cfg(windows)]
 pub use win_impl::{
     classify_local_path, convert_or_mark_in_sync, create_placeholder_item, dehydrate_file,
-    hydrate_file, is_file_hydrated_on_disk, register_sync_root, set_pin_state, sync_root_id,
+    hydrate_file, is_file_hydrated_on_disk, register_sync_root, registration_info, set_pin_state,
+    sync_root_id,
     unregister_sync_root, unregister_sync_root_by_id, CfapiSession,
 };
 

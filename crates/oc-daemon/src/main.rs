@@ -119,6 +119,8 @@ enum VfsCommand {
     UnregisterId {
         id: String,
     },
+    /// Unregister the cloud folders of every VFS space of the configuration (uninstall)
+    UnregisterAll,
 }
 
 #[tokio::main]
@@ -517,6 +519,15 @@ fn cmd_vfs(action: VfsCommand) -> Result<()> {
         VfsCommand::UnregisterId { id } => {
             unregister_sync_root_by_id(&id)?;
             println!("Unregistered Windows CFAPI sync root id {id}");
+        }
+        VfsCommand::UnregisterAll => {
+            let cfg = AppConfig::load_or_default(&AppConfig::default_config_path())?;
+            for sp in cfg.spaces.iter().filter(|s| s.mode == SyncMode::Vfs) {
+                match oc_vfs_win::unregister_sync_root(&sp.local_path, Some(&sp.space_id)) {
+                    Ok(()) => println!("Unregistered cloud folder {}", sp.local_path.display()),
+                    Err(e) => eprintln!("Could not unregister {}: {e}", sp.local_path.display()),
+                }
+            }
         }
     }
     Ok(())
