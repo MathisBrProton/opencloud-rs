@@ -21,6 +21,7 @@ pub struct LocalEntry {
 pub enum SyncAction {
     CreateLocalDir { rel_path: String, item: DavItem },
     CreateRemoteDir { rel_path: String },
+    MoveRemote { from_rel_path: String, to_rel_path: String },
     DownloadFile { item: DavItem },
     UploadFile { rel_path: String, baseline_etag: Option<String> },
     DeleteLocal { rel_path: String },
@@ -374,6 +375,10 @@ pub fn action_path(a: &SyncAction) -> &str {
     match a {
         SyncAction::CreateLocalDir { rel_path, .. }
         | SyncAction::CreateRemoteDir { rel_path }
+        | SyncAction::MoveRemote {
+            to_rel_path: rel_path,
+            ..
+        }
         | SyncAction::UploadFile { rel_path, .. }
         | SyncAction::DeleteLocal { rel_path }
         | SyncAction::DeleteRemote { rel_path } => rel_path,

@@ -45,6 +45,8 @@ struct MockServerInner {
     tus_sessions: HashMap<String, TusSession>,
     propfind_paths: Vec<String>,
     etag_seq: u64,
+    move_count: usize,
+    put_count: usize,
     inject_tus_patch_fail_once: bool,
     sse_tx: broadcast::Sender<String>,
 }
@@ -128,6 +130,8 @@ impl MockState {
                 tus_sessions: HashMap::new(),
                 propfind_paths: Vec::new(),
                 etag_seq: 0,
+                move_count: 0,
+                put_count: 0,
                 inject_tus_patch_fail_once: false,
                 sse_tx,
             })),
@@ -276,6 +280,7 @@ async fn handle_dav(
 
     if method == Method::PUT {
         let mut inner = state.inner.lock().unwrap();
+        inner.put_count += 1;
         if let Some(if_match) = headers.get("if-match").and_then(|v| v.to_str().ok()) {
             let expected = if_match.trim_matches('"');
             if let Some(existing) = inner.files.get(&rel_path) {
@@ -289,6 +294,52 @@ async fn handle_dav(
         resp.headers_mut()
             .insert("etag", HeaderValue::from_str(&format!("\"{etag}\"")).unwrap());
         return resp;
+    }
+
+    if method.as_str() == "MOVE" {
+        let Some(dest_raw) = headers.get("destination").and_then(|v| v.to_str().ok()) else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        let dest_path = dest_raw
+            .find("/dav/")
+            .map(|i| &dest_raw[i..])
+            .unwrap_or(dest_raw);
+        let decoded_dest = percent_encoding::percent_decode_str(dest_path)
+            .decode_utf8_lossy()
+            .trim_matches('/')
+            .to_string();
+        let to_rel = decoded_dest
+            .strip_prefix("dav/spaces/space-1/")
+            .unwrap_or(&decoded_dest)
+            .trim_matches('/')
+            .to_string();
+
+        let mut inner = state.inner.lock().unwrap();
+        if !inner.files.contains_key(&rel_path) {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        inner.move_count += 1;
+        let from_prefix = format!("{rel_path}/");
+        let keys: Vec<String> = inner
+            .files
+            .keys()
+            .filter(|k| *k == &rel_path || k.starts_with(&from_prefix))
+            .cloned()
+            .collect();
+        for k in keys {
+            if let Some(mut item) = inner.files.remove(&k) {
+                let new_k = if k == rel_path {
+                    to_rel.clone()
+                } else {
+                    format!("{to_rel}{}", &k[rel_path.len()..])
+                };
+                item.etag = inner.next_etag();
+                inner.files.insert(new_k, item);
+            }
+        }
+        inner.bump_ancestors(&rel_path);
+        inner.bump_ancestors(&to_rel);
+        return StatusCode::CREATED.into_response();
     }
 
     if method.as_str() == "MKCOL" {
@@ -687,4 +738,74 @@ async fn test_targeted_etag_tree_walk_efficiency() {
     assert!(!recorded.iter().any(|p| p == "dir-00" || p == "dir-09"), "scanned unchanged dirs: {recorded:?}");
     assert!(recorded.iter().any(|p| p == "dir-03"), "did not scan dir-03: {recorded:?}");
     assert!(stats[0].propfind_requests <= 4, "too many propfinds: {}", stats[0].propfind_requests);
+}
+
+#[tokio::test]
+async fn test_local_rename_and_folder_move_uses_webdav_move() {
+    let (mock, url) = MockState::start().await;
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("doc.txt"), b"important payload").unwrap();
+    std::fs::create_dir_all(tmp.path().join("FolderA")).unwrap();
+    std::fs::write(tmp.path().join("FolderA/sub.txt"), b"nested payload").unwrap();
+
+    let engine = Arc::new(make_engine(&url, tmp.path(), 10_000_000));
+    let cancel = CancellationToken::new();
+    let eng_run = engine.clone();
+    let c2 = cancel.clone();
+    let handle = tokio::spawn(async move {
+        let _ = eng_run.run_forever(c2).await;
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let ready = {
+                let inner = mock.inner.lock().unwrap();
+                inner.files.contains_key("doc.txt") && inner.files.contains_key("FolderA/sub.txt")
+            };
+            if ready {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("initial upload timed out");
+
+    {
+        let mut inner = mock.inner.lock().unwrap();
+        inner.put_count = 0;
+        inner.move_count = 0;
+    }
+
+    std::fs::rename(tmp.path().join("doc.txt"), tmp.path().join("doc_renamed.txt")).unwrap();
+    std::fs::rename(tmp.path().join("FolderA"), tmp.path().join("FolderB")).unwrap();
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let done = {
+                let inner = mock.inner.lock().unwrap();
+                inner.files.contains_key("doc_renamed.txt")
+                    && inner.files.contains_key("FolderB/sub.txt")
+                    && !inner.files.contains_key("doc.txt")
+                    && !inner.files.contains_key("FolderA")
+                    && !inner.files.contains_key("FolderA/sub.txt")
+            };
+            if done {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("WebDAV MOVE sync timed out");
+
+    let (moves, puts) = {
+        let inner = mock.inner.lock().unwrap();
+        (inner.move_count, inner.put_count)
+    };
+    assert!(moves >= 2, "expected >= 2 WebDAV MOVE calls, got {moves}");
+    assert_eq!(puts, 0, "expected 0 PUT re-uploads during rename/move, got {puts}");
+
+    cancel.cancel();
+    let _ = handle.await;
 }

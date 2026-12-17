@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use oc_protocol::auth::TokenManager;
 use oc_protocol::sse::{run_sse_loop, RemoteHint};
 use oc_protocol::tus::upload_tus;
-use oc_protocol::webdav::{delete, mkcol, propfind, sha1_file, upload_put, DavItem};
+use oc_protocol::webdav::{delete, mkcol, move_item, propfind, sha1_file, upload_put, DavItem};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, watch, Notify, Semaphore};
 use tokio_util::sync::CancellationToken;
@@ -35,6 +35,8 @@ pub enum EngineState {
 pub struct EngineSnapshot {
     pub state: EngineState,
     pub sse_connected: bool,
+    #[serde(default)]
+    pub http3_active: bool,
     pub active_transfers: usize,
     pub total_synced_ops: u64,
     pub conflict_count: usize,
@@ -47,6 +49,7 @@ impl Default for EngineSnapshot {
         Self {
             state: EngineState::Idle,
             sse_connected: false,
+            http3_active: false,
             active_transfers: 0,
             total_synced_ops: 0,
             conflict_count: 0,
@@ -65,6 +68,7 @@ pub struct SpaceSyncStats {
 
 pub struct SyncEngine {
     pub http: reqwest::Client,
+    pub sse_http: reqwest::Client,
     pub config: AppConfig,
     pub db: SyncDb,
     pub tokens: TokenManager,
@@ -87,7 +91,8 @@ impl SyncEngine {
         }
         let (snapshot_tx, snapshot_rx) = watch::channel(EngineSnapshot::default());
         Self {
-            http,
+            http: http.clone(),
+            sse_http: http,
             config,
             db,
             tokens,
@@ -99,6 +104,13 @@ impl SyncEngine {
             snapshot_rx,
             manual_trigger: Arc::new(Notify::new()),
         }
+    }
+
+    /// Replaces the WebDAV/TUS data client (e.g. with HTTP/3 QUIC) while keeping SSE on HTTP/2.
+    pub fn with_data_client(mut self, data_http: reqwest::Client, http3_active: bool) -> Self {
+        self.http = data_http;
+        self.update_snapshot(|s| s.http3_active = http3_active);
+        self
     }
 
     pub fn is_paused(&self) -> bool {
@@ -372,12 +384,14 @@ impl SyncEngine {
         backend: Arc<dyn SyncBackend>,
         actions: Vec<SyncAction>,
     ) -> Result<()> {
+        let mut moves = Vec::new();
         let mut dir_creates = Vec::new();
         let mut transfers = Vec::new();
         let mut deletes = Vec::new();
 
         for a in actions {
             match a {
+                SyncAction::MoveRemote { .. } => moves.push(a),
                 SyncAction::CreateLocalDir { .. } | SyncAction::CreateRemoteDir { .. } => {
                     dir_creates.push(a);
                 }
@@ -386,6 +400,11 @@ impl SyncEngine {
                 }
                 _ => transfers.push(a),
             }
+        }
+
+        // Phase 0: Remote WebDAV MOVEs sequentially before creates/transfers/deletes.
+        for a in moves {
+            self.execute_single_action(space, &backend, a).await?;
         }
 
         // Phase 1: Directories sequentially in topological shallowest-first order.
@@ -505,6 +524,35 @@ impl SyncEngine {
                         });
                     }
                 }
+                CoalescedKind::Rename { from_rel_path } => {
+                    if self
+                        .db
+                        .get_item(&space.space_id, &from_rel_path)?
+                        .is_some()
+                    {
+                        actions.push(SyncAction::MoveRemote {
+                            from_rel_path,
+                            to_rel_path: ev.rel_path,
+                        });
+                    } else if backend
+                        .classify_local_event(&space.local_path, &ev.rel_path)
+                        .await?
+                        != LocalChangeDecision::SkipInSync
+                    {
+                        if let Some(meta) = backend.local_meta(&space.local_path, &ev.rel_path).await? {
+                            if meta.is_dir {
+                                actions.push(SyncAction::CreateRemoteDir {
+                                    rel_path: ev.rel_path,
+                                });
+                            } else {
+                                actions.push(SyncAction::UploadFile {
+                                    rel_path: ev.rel_path,
+                                    baseline_etag: None,
+                                });
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -533,7 +581,7 @@ impl SyncEngine {
         let (sse_status_tx, mut sse_status_rx) = watch::channel(false);
 
         if let Some(account) = &self.config.account {
-            let http = self.http.clone();
+            let http = self.sse_http.clone();
             let url = account.server_url.clone();
             let tokens = self.tokens.clone();
             let c = cancel.clone();
@@ -692,6 +740,95 @@ async fn execute_action_detached(
                 local_sha1: None,
                 sync_state: "synced".into(),
             })?;
+        }
+        SyncAction::MoveRemote {
+            from_rel_path,
+            to_rel_path,
+        } => {
+            if let Some((parent, _)) = to_rel_path.rsplit_once('/') {
+                let mut acc = String::new();
+                for seg in parent.split('/') {
+                    if !acc.is_empty() {
+                        acc.push('/');
+                    }
+                    acc.push_str(seg);
+                    if db.get_item(&space.space_id, &acc)?.is_none() {
+                        let _ = mkcol(http, &token, &space.dav_url, &acc).await;
+                    }
+                }
+            }
+
+            match move_item(http, &token, &space.dav_url, &from_rel_path, &to_rel_path, true).await
+            {
+                Ok(()) => {
+                    db.rename_subtree(&space.space_id, &from_rel_path, &to_rel_path)?;
+                    if let Ok(info) = propfind(http, &token, &space.dav_url, &to_rel_path, 0).await
+                    {
+                        if let Some(remote_item) = info.into_iter().next() {
+                            if let Ok(Some(mut existing)) =
+                                db.get_item(&space.space_id, &to_rel_path)
+                            {
+                                existing.etag = remote_item.etag;
+                                if !remote_item.remote_id.is_empty() {
+                                    existing.remote_id = remote_item.remote_id.clone();
+                                }
+                                let _ = db.upsert_item(&existing);
+                            }
+                            let _ = backend
+                                .mark_in_sync(
+                                    &space.local_path,
+                                    &space.space_id,
+                                    &remote_item.remote_id,
+                                    &to_rel_path,
+                                )
+                                .await;
+                        }
+                    }
+                    activity.push(
+                        ActivityKind::Info,
+                        &space.name,
+                        to_rel_path,
+                        0,
+                        format!("Déplacé depuis {from_rel_path}"),
+                    );
+                }
+                Err(oc_protocol::ProtocolError::NotFound(_)) => {
+                    // Source missing on remote: drop stale baseline and upload destination if present locally.
+                    db.delete_subtree(&space.space_id, &from_rel_path)?;
+                    if backend
+                        .classify_local_event(&space.local_path, &to_rel_path)
+                        .await?
+                        != LocalChangeDecision::SkipInSync
+                    {
+                        if let Some(meta) = backend.local_meta(&space.local_path, &to_rel_path).await?
+                        {
+                            let fallback = if meta.is_dir {
+                                SyncAction::CreateRemoteDir {
+                                    rel_path: to_rel_path,
+                                }
+                            } else {
+                                SyncAction::UploadFile {
+                                    rel_path: to_rel_path,
+                                    baseline_etag: None,
+                                }
+                            };
+                            Box::pin(execute_action_detached(
+                                http,
+                                db,
+                                echo,
+                                tokens,
+                                activity,
+                                space,
+                                backend,
+                                tus_threshold_bytes,
+                                fallback,
+                            ))
+                            .await?;
+                        }
+                    }
+                }
+                Err(e) => return Err(e.into()),
+            }
         }
         SyncAction::DownloadFile { item } => {
             let (sha1, mtime) = backend

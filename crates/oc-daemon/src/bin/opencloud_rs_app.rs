@@ -5,6 +5,7 @@ use oc_core::config::AppConfig;
 use oc_core::db::SyncDb;
 use oc_daemon::ipc::{ping_daemon, run_ipc_server};
 use oc_daemon::runtime::{spawn_ui_window, DaemonRuntime};
+use oc_daemon::thumb_pipe::run_thumbnail_pipe_server;
 use oc_daemon::tray;
 use tracing_subscriber::EnvFilter;
 
@@ -44,6 +45,11 @@ async fn async_main() -> Result<()> {
     let ipc_port = cfg.ipc_port;
     tokio::spawn(async move {
         run_ipc_server(ipc_port, ipc_rt).await;
+    });
+
+    let thumb_rt = runtime.clone();
+    tokio::spawn(async move {
+        run_thumbnail_pipe_server(thumb_rt).await;
     });
 
     tray::spawn_tray_thread(runtime.clone());

@@ -22,6 +22,24 @@ foreach ($b in $binaries) {
     Copy-Item -Force -Path (Join-Path $releaseDir $b) -Destination (Join-Path $installDir $b)
 }
 
+$thumbSrc = Join-Path $releaseDir "opencloud_rs_thumb.dll"
+$thumbDst = Join-Path $installDir "opencloud-rs-thumb.dll"
+if (Test-Path $thumbSrc) {
+    if (Test-Path $thumbDst) {
+        try {
+            Copy-Item -Force -Path $thumbSrc -Destination $thumbDst -ErrorAction Stop
+        } catch {
+            $oldThumb = "$thumbDst.old"
+            Remove-Item -Force -ErrorAction SilentlyContinue $oldThumb
+            Rename-Item -Path $thumbDst -NewName "opencloud-rs-thumb.dll.old" -ErrorAction SilentlyContinue
+            Copy-Item -Force -Path $thumbSrc -Destination $thumbDst
+        }
+    } else {
+        Copy-Item -Force -Path $thumbSrc -Destination $thumbDst
+    }
+    & (Join-Path $installDir "opencloud-rs.exe") thumbnails install
+}
+
 $startMenuDir = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs"
 $shortcutPath = Join-Path $startMenuDir "OpenCloud RS.lnk"
 $wsh = New-Object -ComObject WScript.Shell

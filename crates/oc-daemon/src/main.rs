@@ -5,17 +5,19 @@ use clap::{Parser, Subcommand};
 use oc_core::config::{AccountConfig, AppConfig, SpaceSyncConfig, SyncMode};
 use oc_core::db::SyncDb;
 use oc_core::ipc_types::{IpcRequest, IpcResponse};
-use oc_core::win_integration::{copy_to_clipboard, set_autostart, set_context_menu};
+use oc_core::win_integration::{
+    copy_to_clipboard, set_autostart, set_context_menu, set_thumbnail_provider,
+};
 use oc_daemon::ipc::{run_ipc_server, send_ipc};
 use oc_daemon::runtime::{spawn_ui_window, DaemonRuntime};
+use oc_daemon::thumb_pipe::run_thumbnail_pipe_server;
 use oc_daemon::tray;
 use oc_protocol::auth::{
     discover_oidc, discover_webfinger, login_interactive, save_tokens_to_keyring, TokenManager,
 };
-use oc_protocol::build_http_client;
+use oc_protocol::{build_http_client, normalize_server_url, probe_http3};
 use oc_protocol::capabilities::fetch_capabilities;
 use oc_protocol::graph::{create_public_link, list_spaces};
-use oc_protocol::normalize_server_url;
 use oc_protocol::sse::OPENCLOUD_SSE_PATH;
 use oc_vfs_win::{register_sync_root, unregister_sync_root, unregister_sync_root_by_id};
 use tokio_util::sync::CancellationToken;
@@ -73,6 +75,11 @@ enum Commands {
     },
     /// Install or remove the Windows Explorer right-click share menu
     ContextMenu {
+        #[command(subcommand)]
+        action: InstallAction,
+    },
+    /// Install or remove the Windows VFS remote thumbnail shell extension
+    Thumbnails {
         #[command(subcommand)]
         action: InstallAction,
     },
@@ -142,6 +149,7 @@ async fn main() -> Result<()> {
         Commands::Share { file, copy } => cmd_share(file, copy).await,
         Commands::Autostart { action } => cmd_autostart(action),
         Commands::ContextMenu { action } => cmd_context_menu(action),
+        Commands::Thumbnails { action } => cmd_thumbnails(action),
         Commands::Vfs { action } => cmd_vfs(action),
     }
 }
@@ -175,6 +183,11 @@ async fn cmd_probe(server_url: &str) -> Result<()> {
     println!(
         "  SSE route status    : {} (expected 401 when unauthenticated)",
         sse_resp.status()
+    );
+    let h3_ok = probe_http3(&base).await;
+    println!(
+        "  HTTP/3 (QUIC)       : {}",
+        if h3_ok { "active" } else { "unavailable (HTTP/2 fallback)" }
     );
     Ok(())
 }
@@ -315,6 +328,11 @@ async fn cmd_daemon() -> Result<()> {
         run_ipc_server(ipc_port, ipc_rt).await;
     });
 
+    let thumb_rt = runtime.clone();
+    tokio::spawn(async move {
+        run_thumbnail_pipe_server(thumb_rt).await;
+    });
+
     tray::spawn_tray_thread(runtime.clone());
 
     let sig_cancel = runtime.app_cancel.clone();
@@ -337,6 +355,14 @@ async fn cmd_status() -> Result<()> {
     println!("  RAM (RSS)       : {:.2} MB", report.rss_mb);
     println!("  Logged in       : {}", report.logged_in);
     println!("  State           : {:?}", report.snapshot.state);
+    println!(
+        "  Transport       : {}",
+        if report.snapshot.http3_active {
+            "HTTP/3 (QUIC)"
+        } else {
+            "HTTP/2"
+        }
+    );
     println!("  SSE real-time   : {}", report.snapshot.sse_connected);
     println!("  Active transfers: {}", report.snapshot.active_transfers);
     println!("  Total synced ops: {}", report.snapshot.total_synced_ops);
@@ -419,6 +445,32 @@ fn cmd_context_menu(action: InstallAction) -> Result<()> {
     println!(
         "Explorer context menu {}",
         if enabled { "installed" } else { "removed" }
+    );
+    Ok(())
+}
+
+fn cmd_thumbnails(action: InstallAction) -> Result<()> {
+    let cli_exe = std::env::current_exe()?;
+    let dll_path = cli_exe
+        .parent()
+        .map(|p| p.join("opencloud-rs-thumb.dll"))
+        .unwrap_or_else(|| PathBuf::from("opencloud-rs-thumb.dll"));
+    let cfg = AppConfig::load_or_default(&AppConfig::default_config_path())?;
+    let vfs_paths: Vec<PathBuf> = cfg
+        .spaces
+        .iter()
+        .filter(|s| s.mode == SyncMode::Vfs)
+        .map(|s| s.local_path.clone())
+        .collect();
+    let enabled = matches!(action, InstallAction::Install);
+    if enabled && !dll_path.exists() {
+        anyhow::bail!("thumbnail DLL not found at {}", dll_path.display());
+    }
+    set_thumbnail_provider(enabled, &dll_path, &vfs_paths)?;
+    println!(
+        "Windows VFS thumbnail provider {} ({})",
+        if enabled { "installed" } else { "removed" },
+        dll_path.display()
     );
     Ok(())
 }

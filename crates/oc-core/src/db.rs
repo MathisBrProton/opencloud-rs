@@ -248,6 +248,29 @@ impl SyncDb {
         Ok(())
     }
 
+    /// Atomically renames an item and all its descendants (`from_rel/...`) to `to_rel/...`.
+    pub fn rename_subtree(&self, space_id: &str, from_rel: &str, to_rel: &str) -> Result<usize> {
+        let mut guard = self.conn.lock().expect("db mutex poisoned");
+        let tx = guard.transaction()?;
+        let to_like = format!("{to_rel}/%");
+        tx.execute(
+            "DELETE FROM items WHERE space_id = ?1 AND (rel_path = ?2 OR rel_path LIKE ?3)",
+            params![space_id, to_rel, to_like],
+        )?;
+        let exact = tx.execute(
+            "UPDATE items SET rel_path = ?3 WHERE space_id = ?1 AND rel_path = ?2",
+            params![space_id, from_rel, to_rel],
+        )?;
+        let from_like = format!("{from_rel}/%");
+        let children = tx.execute(
+            "UPDATE items SET rel_path = ?3 || substr(rel_path, length(?2) + 1)
+             WHERE space_id = ?1 AND rel_path LIKE ?4",
+            params![space_id, from_rel, to_rel, from_like],
+        )?;
+        tx.commit()?;
+        Ok(exact + children)
+    }
+
     pub fn record_conflict(
         &self,
         space_id: &str,
@@ -367,5 +390,39 @@ mod tests {
         db.record_conflict("sp1", "docs/test.txt", "docs/test (conflict).txt", "both modified")
             .unwrap();
         assert_eq!(db.unresolved_conflict_count().unwrap(), 1);
+    }
+
+    #[test]
+    fn sqlite_rename_subtree_updates_dir_and_children() {
+        let db = SyncDb::open_in_memory().unwrap();
+        for (rel, is_dir) in [
+            ("old", true),
+            ("old/a.txt", false),
+            ("old/sub", true),
+            ("old/sub/b.txt", false),
+            ("old_other/c.txt", false),
+        ] {
+            db.upsert_item(&SyncedItem {
+                space_id: "sp1".into(),
+                rel_path: rel.into(),
+                is_dir,
+                remote_id: format!("id-{rel}"),
+                etag: "e1".into(),
+                local_mtime: 10,
+                local_size: 1,
+                local_sha1: None,
+                sync_state: "synced".into(),
+            })
+            .unwrap();
+        }
+
+        let moved = db.rename_subtree("sp1", "old", "new").unwrap();
+        assert_eq!(moved, 4);
+        assert!(db.get_item("sp1", "old").unwrap().is_none());
+        assert!(db.get_item("sp1", "old/a.txt").unwrap().is_none());
+        assert!(db.get_item("sp1", "new").unwrap().is_some());
+        assert!(db.get_item("sp1", "new/a.txt").unwrap().is_some());
+        assert!(db.get_item("sp1", "new/sub/b.txt").unwrap().is_some());
+        assert!(db.get_item("sp1", "old_other/c.txt").unwrap().is_some());
     }
 }

@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use notify::event::{ModifyKind, RenameMode};
 use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use tokio::sync::mpsc;
 
@@ -52,10 +53,12 @@ fn normalize_key(path: &Path) -> PathBuf {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CoalescedKind {
     Upsert,
     Delete,
+    /// Renamed or moved from `from_rel_path` -> `SettledEvent.rel_path`.
+    Rename { from_rel_path: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,6 +78,7 @@ pub enum RawOp {
 struct PendingEntry {
     op: RawOp,
     was_created: bool,
+    rename_from: Option<String>,
     deadline: Instant,
     retries: u32,
 }
@@ -83,10 +87,12 @@ struct PendingEntry {
 /// - `Create + Modify*` -> `Upsert`
 /// - `Create + Delete` -> dropped (no-op for temp files!)
 /// - `Modify + Delete` -> `Delete`
+/// - `Rename(From) + Rename(To)` -> `Rename { from_rel_path }` (preserving chains `A->B->C`)
 /// - Locked files on Windows -> re-queued with backoff without stalling other paths.
 pub struct BurstCoalescer {
     debounce: Duration,
     pending: HashMap<String, PendingEntry>,
+    pending_rename_from: Option<(String, Instant)>,
 }
 
 impl BurstCoalescer {
@@ -94,11 +100,16 @@ impl BurstCoalescer {
         Self {
             debounce,
             pending: HashMap::new(),
+            pending_rename_from: None,
         }
     }
 
+    fn normalize_rel(rel_path: impl Into<String>) -> String {
+        rel_path.into().replace('\\', "/").trim_matches('/').to_string()
+    }
+
     pub fn push(&mut self, rel_path: impl Into<String>, op: RawOp, now: Instant) {
-        let rel = rel_path.into().replace('\\', "/").trim_matches('/').to_string();
+        let rel = Self::normalize_rel(rel_path);
         if rel.is_empty() {
             return;
         }
@@ -112,15 +123,17 @@ impl BurstCoalescer {
                         self.pending.remove(&rel);
                     }
                     (_, RawOp::Delete) => {
-                        entry.op = RawOp::Delete;
+                        if let Some(orig_from) = entry.rename_from.take() {
+                            self.pending.remove(&rel);
+                            self.push(orig_from, RawOp::Delete, now);
+                        } else {
+                            entry.op = RawOp::Delete;
+                        }
                     }
                     (true, _) => {
                         entry.op = RawOp::Create;
                     }
-                    (false, RawOp::Create) => {
-                        entry.op = RawOp::Modify;
-                    }
-                    (false, RawOp::Modify) => {
+                    (false, RawOp::Create) | (false, RawOp::Modify) => {
                         entry.op = RawOp::Modify;
                     }
                 }
@@ -131,6 +144,7 @@ impl BurstCoalescer {
                     PendingEntry {
                         op,
                         was_created: op == RawOp::Create,
+                        rename_from: None,
                         deadline,
                         retries: 0,
                     },
@@ -139,8 +153,108 @@ impl BurstCoalescer {
         }
     }
 
+    /// Records the source side of an OS rename event (`RenameMode::From`).
+    pub fn push_rename_from(&mut self, rel_path: impl Into<String>, now: Instant) {
+        let rel = Self::normalize_rel(rel_path);
+        if rel.is_empty() {
+            return;
+        }
+        if let Some((prev_from, _)) = self.pending_rename_from.take() {
+            if prev_from != rel {
+                self.push(prev_from, RawOp::Delete, now);
+            }
+        }
+        self.pending_rename_from = Some((rel, now));
+    }
+
+    /// Records the destination side of an OS rename event (`RenameMode::To`), pairing with `pending_rename_from` if present.
+    pub fn push_rename_to(&mut self, rel_path: impl Into<String>, now: Instant) {
+        let to = Self::normalize_rel(rel_path);
+        if to.is_empty() {
+            self.flush_stale_rename_from(now);
+            return;
+        }
+        let deadline = now + self.debounce;
+        if let Some((from, _)) = self.pending_rename_from.take() {
+            if from == to {
+                return;
+            }
+            if let Some(prev) = self.pending.remove(&from) {
+                if prev.was_created {
+                    // Created and renamed before ever syncing -> upload directly at destination.
+                    self.pending.insert(
+                        to,
+                        PendingEntry {
+                            op: RawOp::Create,
+                            was_created: true,
+                            rename_from: None,
+                            deadline,
+                            retries: 0,
+                        },
+                    );
+                    return;
+                }
+                if let Some(orig_from) = prev.rename_from {
+                    // Chained rename A -> B -> C: collapse to A -> C (or no-op if C == A).
+                    if orig_from != to {
+                        self.pending.insert(
+                            to,
+                            PendingEntry {
+                                op: RawOp::Modify,
+                                was_created: false,
+                                rename_from: Some(orig_from),
+                                deadline,
+                                retries: 0,
+                            },
+                        );
+                    }
+                    return;
+                }
+            }
+            self.pending.insert(
+                to,
+                PendingEntry {
+                    op: RawOp::Modify,
+                    was_created: false,
+                    rename_from: Some(from),
+                    deadline,
+                    retries: 0,
+                },
+            );
+        } else {
+            // Moved into the sync root from outside (or from an ignored temp file).
+            self.push(to, RawOp::Create, now);
+        }
+    }
+
+    /// Records an atomic two-path rename event (`RenameMode::Both`).
+    pub fn push_rename_both(
+        &mut self,
+        from_rel: impl Into<String>,
+        to_rel: impl Into<String>,
+        now: Instant,
+    ) {
+        self.push_rename_from(from_rel, now);
+        self.push_rename_to(to_rel, now);
+    }
+
+    /// Flushes any unpaired `pending_rename_from` as a `Delete` (e.g. moved to an ignored path or outside root).
+    pub fn flush_stale_rename_from(&mut self, now: Instant) {
+        if let Some((from, _)) = self.pending_rename_from.take() {
+            self.push(from, RawOp::Delete, now);
+        }
+    }
+
     /// Drains events whose debounce deadline has elapsed.
     pub fn drain_ready(&mut self, now: Instant) -> Vec<SettledEvent> {
+        if let Some((_, ts)) = self.pending_rename_from {
+            if ts + self.debounce <= now {
+                if let Some((from, _)) = self.pending_rename_from.take() {
+                    self.push(from, RawOp::Delete, ts);
+                }
+            }
+        }
+
         let ready_keys: Vec<String> = self
             .pending
             .iter()
@@ -151,9 +265,13 @@ impl BurstCoalescer {
         let mut out = Vec::with_capacity(ready_keys.len());
         for k in ready_keys {
             if let Some(entry) = self.pending.remove(&k) {
-                let kind = match entry.op {
-                    RawOp::Create | RawOp::Modify => CoalescedKind::Upsert,
-                    RawOp::Delete => CoalescedKind::Delete,
+                let kind = if let Some(from_rel_path) = entry.rename_from {
+                    CoalescedKind::Rename { from_rel_path }
+                } else {
+                    match entry.op {
+                        RawOp::Create | RawOp::Modify => CoalescedKind::Upsert,
+                        RawOp::Delete => CoalescedKind::Delete,
+                    }
                 };
                 out.push(SettledEvent { rel_path: k, kind });
             }
@@ -163,7 +281,7 @@ impl BurstCoalescer {
 
     /// Re-queues a path that was locked (e.g. `ERROR_SHARING_VIOLATION` on Windows) with bounded backoff.
     pub fn requeue_locked(&mut self, rel_path: &str, now: Instant) -> bool {
-        let key = rel_path.replace('\\', "/").trim_matches('/').to_string();
+        let key = Self::normalize_rel(rel_path);
         let retries = self.pending.get(&key).map(|e| e.retries + 1).unwrap_or(1);
         if retries > 8 {
             return false;
@@ -174,6 +292,7 @@ impl BurstCoalescer {
             PendingEntry {
                 op: RawOp::Modify,
                 was_created: false,
+                rename_from: None,
                 deadline: now + Duration::from_millis(delay_ms),
                 retries,
             },
@@ -182,7 +301,12 @@ impl BurstCoalescer {
     }
 
     pub fn next_deadline(&self) -> Option<Instant> {
-        self.pending.values().map(|e| e.deadline).min()
+        let pending_min = self.pending.values().map(|e| e.deadline).min();
+        let rename_min = self.pending_rename_from.as_ref().map(|(_, ts)| *ts + self.debounce);
+        match (pending_min, rename_min) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 }
 
@@ -224,25 +348,101 @@ pub fn spawn_space_watcher(
                 maybe_ev = raw_rx.recv() => {
                     let Some(ev_res) = maybe_ev else { break; };
                     if let Ok(ev) = ev_res {
-                        let op = match ev.kind {
-                            EventKind::Create(_) => Some(RawOp::Create),
-                            EventKind::Modify(_) => Some(RawOp::Modify),
-                            EventKind::Remove(_) => Some(RawOp::Delete),
-                            _ => None,
-                        };
-                        if let Some(op) = op {
-                            let now = Instant::now();
-                            for path in ev.paths {
-                                if echo.is_suppressed(&path) {
-                                    continue;
-                                }
-                                if let Ok(rel) = path.strip_prefix(&root) {
-                                    let rel_str = rel.to_string_lossy().replace('\\', "/");
-                                    if !rel_str.is_empty() && !ignore.is_ignored(&rel_str) {
-                                        coalescer.push(rel_str, op, now);
+                        let now = Instant::now();
+                        match ev.kind {
+                            EventKind::Modify(ModifyKind::Name(RenameMode::Both))
+                                if ev.paths.len() >= 2 =>
+                            {
+                                let from_p = &ev.paths[0];
+                                let to_p = &ev.paths[1];
+                                if !echo.is_suppressed(from_p) && !echo.is_suppressed(to_p) {
+                                    let from_rel = rel_if_valid(&root, from_p);
+                                    let to_rel = rel_if_valid(&root, to_p);
+                                    match (from_rel, to_rel) {
+                                        (Some(f), Some(t)) => {
+                                            let f_ign = ignore.is_ignored(&f);
+                                            let t_ign = ignore.is_ignored(&t);
+                                            match (f_ign, t_ign) {
+                                                (false, false) => coalescer.push_rename_both(f, t, now),
+                                                (true, false) => coalescer.push(t, RawOp::Create, now),
+                                                (false, true) => coalescer.push(f, RawOp::Delete, now),
+                                                (true, true) => {}
+                                            }
+                                        }
+                                        (None, Some(t)) if !ignore.is_ignored(&t) => {
+                                            coalescer.push(t, RawOp::Create, now);
+                                        }
+                                        (Some(f), None) if !ignore.is_ignored(&f) => {
+                                            coalescer.push(f, RawOp::Delete, now);
+                                        }
+                                        _ => {}
                                     }
                                 }
                             }
+                            EventKind::Modify(ModifyKind::Name(RenameMode::From)) => {
+                                for path in ev.paths {
+                                    if echo.is_suppressed(&path) {
+                                        continue;
+                                    }
+                                    if let Some(rel) = rel_if_valid(&root, &path) {
+                                        if !ignore.is_ignored(&rel) {
+                                            coalescer.push_rename_from(rel, now);
+                                        }
+                                    }
+                                }
+                            }
+                            EventKind::Modify(ModifyKind::Name(RenameMode::To)) => {
+                                for path in ev.paths {
+                                    if echo.is_suppressed(&path) {
+                                        continue;
+                                    }
+                                    if let Some(rel) = rel_if_valid(&root, &path) {
+                                        if ignore.is_ignored(&rel) {
+                                            coalescer.flush_stale_rename_from(now);
+                                        } else {
+                                            coalescer.push_rename_to(rel, now);
+                                        }
+                                    } else {
+                                        coalescer.flush_stale_rename_from(now);
+                                    }
+                                }
+                            }
+                            EventKind::Modify(ModifyKind::Name(_)) => {
+                                for path in ev.paths {
+                                    if echo.is_suppressed(&path) {
+                                        continue;
+                                    }
+                                    if let Some(rel) = rel_if_valid(&root, &path) {
+                                        if !ignore.is_ignored(&rel) {
+                                            let op = if path.exists() {
+                                                RawOp::Modify
+                                            } else {
+                                                RawOp::Delete
+                                            };
+                                            coalescer.push(rel, op, now);
+                                        }
+                                    }
+                                }
+                            }
+                            EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_) => {
+                                let op = match ev.kind {
+                                    EventKind::Create(_) => RawOp::Create,
+                                    EventKind::Modify(_) => RawOp::Modify,
+                                    EventKind::Remove(_) => RawOp::Delete,
+                                    _ => continue,
+                                };
+                                for path in ev.paths {
+                                    if echo.is_suppressed(&path) {
+                                        continue;
+                                    }
+                                    if let Some(rel) = rel_if_valid(&root, &path) {
+                                        if !ignore.is_ignored(&rel) {
+                                            coalescer.push(rel, op, now);
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -271,6 +471,16 @@ pub fn spawn_space_watcher(
     });
 
     Ok(watcher)
+}
+
+fn rel_if_valid(root: &Path, path: &Path) -> Option<String> {
+    let rel = path.strip_prefix(root).ok()?;
+    let rel_str = rel.to_string_lossy().replace('\\', "/");
+    if rel_str.is_empty() {
+        None
+    } else {
+        Some(rel_str)
+    }
 }
 
 #[cfg(test)]
@@ -312,5 +522,73 @@ mod tests {
         assert!(!sup.is_suppressed(&p));
         sup.suppress(&p);
         assert!(sup.is_suppressed(&p));
+    }
+
+    #[test]
+    fn coalescer_pairs_rename_from_and_to() {
+        let mut c = BurstCoalescer::new(Duration::from_millis(100));
+        let t0 = Instant::now();
+        c.push_rename_from("docs/old.txt", t0);
+        c.push_rename_to("docs/new.txt", t0 + Duration::from_millis(5));
+        let ready = c.drain_ready(t0 + Duration::from_millis(150));
+        assert_eq!(
+            ready,
+            vec![SettledEvent {
+                rel_path: "docs/new.txt".into(),
+                kind: CoalescedKind::Rename {
+                    from_rel_path: "docs/old.txt".into(),
+                },
+            }]
+        );
+    }
+
+    #[test]
+    fn coalescer_chains_multiple_renames() {
+        let mut c = BurstCoalescer::new(Duration::from_millis(100));
+        let t0 = Instant::now();
+        c.push_rename_both("a.txt", "b.txt", t0);
+        c.push_rename_both("b.txt", "c.txt", t0 + Duration::from_millis(10));
+        let ready = c.drain_ready(t0 + Duration::from_millis(200));
+        assert_eq!(
+            ready,
+            vec![SettledEvent {
+                rel_path: "c.txt".into(),
+                kind: CoalescedKind::Rename {
+                    from_rel_path: "a.txt".into(),
+                },
+            }]
+        );
+    }
+
+    #[test]
+    fn coalescer_unpaired_rename_from_becomes_delete() {
+        let mut c = BurstCoalescer::new(Duration::from_millis(100));
+        let t0 = Instant::now();
+        c.push_rename_from("moved_out.txt", t0);
+        assert!(c.drain_ready(t0 + Duration::from_millis(50)).is_empty());
+        let ready = c.drain_ready(t0 + Duration::from_millis(150));
+        assert_eq!(
+            ready,
+            vec![SettledEvent {
+                rel_path: "moved_out.txt".into(),
+                kind: CoalescedKind::Delete,
+            }]
+        );
+    }
+
+    #[test]
+    fn coalescer_create_then_rename_becomes_upsert() {
+        let mut c = BurstCoalescer::new(Duration::from_millis(100));
+        let t0 = Instant::now();
+        c.push("new_tmp.txt", RawOp::Create, t0);
+        c.push_rename_both("new_tmp.txt", "final.txt", t0 + Duration::from_millis(10));
+        let ready = c.drain_ready(t0 + Duration::from_millis(200));
+        assert_eq!(
+            ready,
+            vec![SettledEvent {
+                rel_path: "final.txt".into(),
+                kind: CoalescedKind::Upsert,
+            }]
+        );
     }
 }

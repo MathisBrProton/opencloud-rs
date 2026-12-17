@@ -451,6 +451,108 @@ pub async fn move_item(
     }
 }
 
+/// Returns `true` if the file extension is commonly supported by OpenCloud's thumbnail generator.
+pub fn is_thumbnail_supported_ext(rel_path: &str) -> bool {
+    let Some(ext) = Path::new(rel_path).extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "jpg"
+            | "jpeg"
+            | "png"
+            | "gif"
+            | "webp"
+            | "bmp"
+            | "tif"
+            | "tiff"
+            | "heic"
+            | "heif"
+            | "avif"
+            | "svg"
+            | "pdf"
+            | "mp4"
+            | "mov"
+            | "mkv"
+            | "webm"
+            | "docx"
+            | "xlsx"
+            | "pptx"
+            | "odt"
+            | "ods"
+            | "odp"
+            | "txt"
+            | "md"
+    )
+}
+
+/// Fetches a scaled thumbnail image (PNG/JPEG/WebP) from OpenCloud without hydrating the file.
+pub async fn fetch_thumbnail(
+    http: &reqwest::Client,
+    bearer_token: &str,
+    server_url: &str,
+    space_dav_url: &str,
+    remote_id: Option<&str>,
+    rel_path: &str,
+    size_px: u32,
+) -> Result<Vec<u8>> {
+    let px = size_px.clamp(32, 512);
+    let base = server_url.trim_end_matches('/');
+    let mut candidates = Vec::with_capacity(2);
+    if let Some(id) = remote_id.filter(|s| !s.is_empty()) {
+        candidates.push(format!(
+            "{base}/dav/spaces/{id}?scalingup=0&preview=1&processor=thumbnail&x={px}&y={px}"
+        ));
+    }
+    let dav_url = encode_dav_path(space_dav_url, rel_path);
+    candidates.push(format!(
+        "{dav_url}?scalingup=0&preview=1&x={px}&y={px}&a=1"
+    ));
+
+    let mut last_err = ProtocolError::NotFound(dav_url);
+    for url in candidates {
+        let resp = match http.get(&url).bearer_auth(bearer_token).send().await {
+            Ok(r) => r,
+            Err(e) => {
+                last_err = e.into();
+                continue;
+            }
+        };
+        let status = resp.status().as_u16();
+        if status == 401 {
+            return Err(ProtocolError::Unauthorized);
+        }
+        if status == 200 {
+            let is_image_ct = resp
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("image/"));
+            let bytes = resp.bytes().await?;
+            if (1..=4_000_000).contains(&bytes.len()) && (is_image_ct || looks_like_image(&bytes)) {
+                return Ok(bytes.to_vec());
+            }
+            last_err = ProtocolError::HttpStatus {
+                status: 415,
+                body: "non-image thumbnail payload".into(),
+            };
+        } else {
+            last_err = ProtocolError::HttpStatus {
+                status,
+                body: String::new(),
+            };
+        }
+    }
+    Err(last_err)
+}
+
+fn looks_like_image(b: &[u8]) -> bool {
+    b.starts_with(b"\x89PNG\r\n\x1a\n")
+        || b.starts_with(&[0xFF, 0xD8, 0xFF])
+        || b.starts_with(b"GIF8")
+        || (b.len() >= 12 && &b[0..4] == b"RIFF" && &b[8..12] == b"WEBP")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -521,5 +623,13 @@ mod tests {
             items[1].sha1.as_deref(),
             Some("2aae6c35c94fcfb415dbe95f408b9ce91ee846ed")
         );
+    }
+
+    #[test]
+    fn thumbnail_ext_filter_works() {
+        assert!(is_thumbnail_supported_ext("photos/vacances.JPG"));
+        assert!(is_thumbnail_supported_ext("docs/rapport.pdf"));
+        assert!(!is_thumbnail_supported_ext("archive.tar.gz"));
+        assert!(!is_thumbnail_supported_ext("noext"));
     }
 }

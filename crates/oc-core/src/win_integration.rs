@@ -1,6 +1,8 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::{CoreError, Result};
+
+pub const THUMB_PROVIDER_CLSID: &str = "{8F4E2D1C-9B7A-4E6D-A5C3-2F1E8D7C6B5A}";
 
 pub fn format_autostart_command(app_exe: &Path) -> String {
     format!("\"{}\"", app_exe.display())
@@ -20,10 +22,11 @@ mod win {
     };
     use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
     use windows::Win32::System::Registry::{
-        RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW, RegOpenKeyExW,
-        RegQueryValueExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE,
-        REG_OPTION_NON_VOLATILE, REG_SZ,
+        RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW, RegEnumKeyExW,
+        RegEnumValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
+        HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
     };
+    use windows::Win32::UI::Shell::{SHChangeNotify, SHCNE_ASSOCCHANGED, SHCNF_IDLIST};
 
     const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
     const RUN_VALUE: &str = "OpenCloudRS";
@@ -188,6 +191,173 @@ mod win {
             .map_err(|e| CoreError::Io(std::io::Error::other(e.to_string())))
     }
 
+    fn normalize_reg_path(raw: &str) -> String {
+        raw.replace('/', "\\")
+            .strip_prefix(r"\\?\")
+            .unwrap_or(&raw.replace('/', "\\"))
+            .trim_end_matches('\\')
+            .to_ascii_lowercase()
+    }
+
+    pub fn set_thumbnail_provider(
+        enabled: bool,
+        dll_path: &Path,
+        sync_root_paths: &[PathBuf],
+    ) -> Result<()> {
+        let clsid_key = format!("Software\\Classes\\CLSID\\{THUMB_PROVIDER_CLSID}");
+        let inproc_key = format!("{clsid_key}\\InprocServer32");
+
+        if enabled {
+            let dll_str = dll_path.to_string_lossy().to_string();
+            set_hkcu_default_sz(&clsid_key, "OpenCloud RS Thumbnail Provider")?;
+            set_hkcu_default_sz(&inproc_key, &dll_str)?;
+            set_hkcu_named_sz(&inproc_key, "ThreadingModel", "Both")?;
+        } else {
+            let subkey = HSTRING::from(clsid_key.as_str());
+            let _ = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, &subkey) };
+        }
+
+        // Link ThumbnailProvider CLSID onto matching SyncRootManager entries without touching UserSyncRoots.
+        let targets: Vec<String> = sync_root_paths
+            .iter()
+            .map(|p| normalize_reg_path(&p.to_string_lossy()))
+            .collect();
+        let srm_root = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager";
+        let srm_h = HSTRING::from(srm_root);
+        let mut h_srm = HKEY::default();
+        if unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, &srm_h, 0, KEY_READ, &mut h_srm) }.is_ok() {
+            let mut idx = 0u32;
+            loop {
+                let mut name_buf = [0u16; 512];
+                let mut name_len = name_buf.len() as u32;
+                let res = unsafe {
+                    RegEnumKeyExW(
+                        h_srm,
+                        idx,
+                        windows::core::PWSTR(name_buf.as_mut_ptr()),
+                        &mut name_len,
+                        None,
+                        windows::core::PWSTR::null(),
+                        None,
+                        None,
+                    )
+                };
+                if res.is_err() {
+                    break;
+                }
+                idx += 1;
+                let child_name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
+                let user_roots_key = format!("{srm_root}\\{child_name}\\UserSyncRoots");
+                let mut matched = false;
+                let mut h_ur = HKEY::default();
+                if unsafe {
+                    RegOpenKeyExW(
+                        HKEY_LOCAL_MACHINE,
+                        &HSTRING::from(user_roots_key.as_str()),
+                        0,
+                        KEY_READ,
+                        &mut h_ur,
+                    )
+                }
+                .is_ok()
+                {
+                    let mut v_idx = 0u32;
+                    loop {
+                        let mut vn = [0u16; 256];
+                        let mut vn_len = vn.len() as u32;
+                        let mut data = [0u8; 2048];
+                        let mut data_len = data.len() as u32;
+                        let v_res = unsafe {
+                            RegEnumValueW(
+                                h_ur,
+                                v_idx,
+                                windows::core::PWSTR(vn.as_mut_ptr()),
+                                &mut vn_len,
+                                None,
+                                None,
+                                Some(data.as_mut_ptr()),
+                                Some(&mut data_len),
+                            )
+                        };
+                        if v_res.is_err() {
+                            break;
+                        }
+                        v_idx += 1;
+                        let u16_len = (data_len as usize) / 2;
+                        let u16_slice = unsafe {
+                            std::slice::from_raw_parts(data.as_ptr() as *const u16, u16_len)
+                        };
+                        let val_str = String::from_utf16_lossy(u16_slice)
+                            .trim_end_matches('\0')
+                            .to_string();
+                        let norm_val = normalize_reg_path(&val_str);
+                        if targets.iter().any(|t| t == &norm_val) {
+                            matched = true;
+                            break;
+                        }
+                    }
+                    unsafe {
+                        let _ = RegCloseKey(h_ur);
+                    }
+                }
+
+                if matched {
+                    let sync_key = format!("{srm_root}\\{child_name}");
+                    let mut h_sync = HKEY::default();
+                    if unsafe {
+                        RegOpenKeyExW(
+                            HKEY_LOCAL_MACHINE,
+                            &HSTRING::from(sync_key.as_str()),
+                            0,
+                            KEY_SET_VALUE,
+                            &mut h_sync,
+                        )
+                    }
+                    .is_ok()
+                    {
+                        let tp_name = HSTRING::from("ThumbnailProvider");
+                        if enabled {
+                            let wide: Vec<u16> = THUMB_PROVIDER_CLSID
+                                .encode_utf16()
+                                .chain(std::iter::once(0))
+                                .collect();
+                            let bytes = unsafe {
+                                std::slice::from_raw_parts(
+                                    wide.as_ptr() as *const u8,
+                                    wide.len() * 2,
+                                )
+                            };
+                            let set_res =
+                                unsafe { RegSetValueExW(h_sync, &tp_name, 0, REG_SZ, Some(bytes)) };
+                            if set_res.is_err() {
+                                unsafe {
+                                    let _ = RegCloseKey(h_sync);
+                                    let _ = RegCloseKey(h_srm);
+                                }
+                                return set_res
+                                    .ok()
+                                    .map_err(|e| CoreError::Io(std::io::Error::other(e.to_string())));
+                            }
+                        } else {
+                            let _ = unsafe { RegDeleteValueW(h_sync, &tp_name) };
+                        }
+                        unsafe {
+                            let _ = RegCloseKey(h_sync);
+                        }
+                    }
+                }
+            }
+            unsafe {
+                let _ = RegCloseKey(h_srm);
+            }
+        }
+
+        unsafe {
+            SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
+        }
+        Ok(())
+    }
+
     pub fn copy_to_clipboard(text: &str) -> Result<()> {
         let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
         let byte_len = wide.len() * 2;
@@ -214,7 +384,7 @@ mod win {
 #[cfg(windows)]
 pub use win::{
     copy_to_clipboard, is_autostart_enabled, is_context_menu_installed, set_autostart,
-    set_context_menu,
+    set_context_menu, set_thumbnail_provider,
 };
 
 #[cfg(not(windows))]
@@ -239,6 +409,15 @@ pub fn set_context_menu(_enabled: bool, _cli_exe: &Path) -> Result<()> {
 
 #[cfg(not(windows))]
 pub fn copy_to_clipboard(_text: &str) -> Result<()> {
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn set_thumbnail_provider(
+    _enabled: bool,
+    _dll_path: &Path,
+    _sync_root_paths: &[PathBuf],
+) -> Result<()> {
     Ok(())
 }
 

@@ -8,7 +8,7 @@ use oc_core::config::{AppConfig, SpaceSyncConfig, SyncMode};
 use oc_core::db::SyncDb;
 use oc_core::engine::{EngineSnapshot, SyncEngine};
 use oc_protocol::auth::TokenManager;
-use oc_protocol::build_http_client;
+use oc_protocol::{build_best_data_client, build_http_client};
 use oc_protocol::graph::create_public_link;
 use oc_vfs_win::VfsSyncBackend;
 use tokio::sync::{watch, RwLock};
@@ -19,6 +19,7 @@ use tokio_util::sync::CancellationToken;
 /// unauthenticated startup and hot-reloading when config or login changes.
 pub struct DaemonRuntime {
     pub http: reqwest::Client,
+    pub data_http: RwLock<reqwest::Client>,
     pub config: RwLock<AppConfig>,
     pub db: SyncDb,
     pub engine: RwLock<Option<Arc<SyncEngine>>>,
@@ -36,7 +37,8 @@ impl DaemonRuntime {
         let http = build_http_client()?;
         let (status_tx, status_rx) = watch::channel(EngineSnapshot::default());
         Ok(Arc::new(Self {
-            http,
+            http: http.clone(),
+            data_http: RwLock::new(http),
             config: RwLock::new(cfg),
             db,
             engine: RwLock::new(None),
@@ -74,12 +76,23 @@ impl DaemonRuntime {
             }
         };
 
+        let (data_http, http3_active) = build_best_data_client(&account.server_url)
+            .await
+            .unwrap_or_else(|_| (self.http.clone(), false));
+        *self.data_http.write().await = data_http.clone();
+        tracing::info!(
+            "HTTP transport for {} : {}",
+            account.server_url,
+            if http3_active { "HTTP/3 (QUIC)" } else { "HTTP/2" }
+        );
+
         let mut engine = SyncEngine::new(
             self.http.clone(),
             cfg.clone(),
             self.db.clone(),
             tokens.clone(),
-        );
+        )
+        .with_data_client(data_http.clone(), http3_active);
 
         let vfs_roots: Vec<(PathBuf, String, String, String)> = cfg
             .spaces
@@ -130,7 +143,7 @@ impl DaemonRuntime {
                 match oc_vfs_win::CfapiSession::connect(
                     root,
                     handle.clone(),
-                    self.http.clone(),
+                    data_http.clone(),
                     tokens.clone(),
                     space_dav_urls.clone(),
                 ) {
