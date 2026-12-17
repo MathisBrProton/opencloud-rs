@@ -53,9 +53,7 @@ async fn check_and_install(rt: &Arc<DaemonRuntime>) -> Result<()> {
         s.available = found.as_ref().map(|r| r.version.clone());
     }
     let Some(release) = found else {
-        if token.is_none() {
-            tracing::info!("update: no release visible (a GitHub token is needed if the repository is private)");
-        }
+        tracing::info!("update: up to date ({})", env!("CARGO_PKG_VERSION"));
         return Ok(());
     };
     tracing::info!("update: version {} available", release.version);
