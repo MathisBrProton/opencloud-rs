@@ -2972,7 +2972,7 @@ dependencies = [
 
 [[package]]
 name = "oc-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -3007,7 +3007,7 @@ dependencies = [
 
 [[package]]
 name = "oc-daemon"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3031,7 +3031,7 @@ dependencies = [
 
 [[package]]
 name = "oc-protocol"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -3057,7 +3057,7 @@ dependencies = [
 
 [[package]]
 name = "oc-setup"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "embed-resource",
  "flate2",
@@ -3066,7 +3066,7 @@ dependencies = [
 
 [[package]]
 name = "oc-thumb-win"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "windows",
  "windows-core 0.58.0",
@@ -3074,7 +3074,7 @@ dependencies = [
 
 [[package]]
 name = "oc-ui"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3091,7 +3091,7 @@ dependencies = [
 
 [[package]]
 name = "oc-vfs-win"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
