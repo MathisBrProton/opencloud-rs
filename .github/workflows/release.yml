@@ -54,5 +54,5 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "${{ github.ref_name }}" dist/opencloud-rs-windows-x64.zip dist/SHA256SUMS.txt `
+          gh release create "${{ github.ref_name }}" dist/OpenCloudRS-Setup.exe dist/opencloud-rs-windows-x64.zip dist/SHA256SUMS.txt `
             --title "OpenCloud RS ${{ github.ref_name }}" --generate-notes

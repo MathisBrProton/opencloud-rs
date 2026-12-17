@@ -1,6 +1,12 @@
 // Shared by the build scripts of oc-daemon and oc-ui (`include!`): embeds the app icon and the
 // version information (shown by the Explorer, the Task Manager and "Installed apps").
+#[allow(dead_code)]
 fn embed_windows_resources(description: &str) {
+    embed_windows_resources_with(description, "");
+}
+
+/// Same, with more resource lines (e.g. a manifest).
+fn embed_windows_resources_with(description: &str, extra: &str) {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
@@ -36,7 +42,7 @@ BEGIN
     VALUE "Translation", 0x040c, 1200
   END
 END
-"#
+{extra}"#
     );
     let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("app.rc");
     std::fs::write(&out, rc).unwrap();

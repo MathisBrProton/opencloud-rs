@@ -1,6 +1,6 @@
-# Builds the Windows release package from target\release (after cargo build --release):
-# dist\opencloud-rs-windows-x64.zip and dist\SHA256SUMS.txt, the two files attached to each
-# GitHub release and used by the automatic updates.
+﻿# Builds the Windows release package from target\release (after cargo build --release):
+# dist\OpenCloudRS-Setup.exe (the one file people download: it carries everything below),
+# dist\opencloud-rs-windows-x64.zip (used by the automatic updates) and dist\SHA256SUMS.txt.
 #
 #   powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package-release.ps1
 $ErrorActionPreference = "Stop"
@@ -26,8 +26,23 @@ foreach ($f in $files) {
 }
 $zip = Join-Path $dist "opencloud-rs-windows-x64.zip"
 Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $zip
-$hash = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower()
-Set-Content -Path (Join-Path $dist "SHA256SUMS.txt") -Value "$hash  opencloud-rs-windows-x64.zip" -Encoding ascii -NoNewline
+
+# The installer, with the same files inside.
+$env:OC_SETUP_PAYLOAD = $stage
+try {
+    cargo +1.99.1-x86_64-pc-windows-gnu build --release -p oc-setup
+    if ($LASTEXITCODE -ne 0) { throw "Compilation de l'installateur impossible" }
+} finally {
+    Remove-Item Env:\OC_SETUP_PAYLOAD
+}
+$setup = Join-Path $dist "OpenCloudRS-Setup.exe"
+Copy-Item (Join-Path $release "opencloud-rs-setup.exe") $setup
+
+$sums = foreach ($f in @($setup, $zip)) {
+    "$((Get-FileHash -Algorithm SHA256 $f).Hash.ToLower())  $(Split-Path -Leaf $f)"
+}
+Set-Content -Path (Join-Path $dist "SHA256SUMS.txt") -Value ($sums -join "`n") -Encoding ascii -NoNewline
 Remove-Item $stage -Recurse -Force
+Write-Host "Installateur : $setup"
 Write-Host "Paquet : $zip"
-Write-Host "SHA-256 : $hash"
+$sums | ForEach-Object { Write-Host $_ }

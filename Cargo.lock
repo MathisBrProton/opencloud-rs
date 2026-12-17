@@ -3056,6 +3056,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "oc-setup"
+version = "0.2.0"
+dependencies = [
+ "embed-resource",
+ "flate2",
+ "windows",
+]
+
+[[package]]
 name = "oc-thumb-win"
 version = "0.2.0"
 dependencies = [

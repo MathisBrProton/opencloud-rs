@@ -30,19 +30,18 @@ rapide, et pensé pour s'intégrer à Windows 11 comme une application du systè
 
 ## Installation
 
-1. Téléchargez `opencloud-rs-windows-x64.zip` depuis la
-   [dernière version](https://github.com/MathisBrProton/opencloud-rs/releases/latest) et
-   décompressez-le.
-2. Dans le dossier décompressé, lancez :
+Téléchargez **`OpenCloudRS-Setup.exe`** depuis la
+[dernière version](https://github.com/MathisBrProton/opencloud-rs/releases/latest) et
+double-cliquez dessus.
 
-   ```powershell
-   powershell -NoProfile -ExecutionPolicy Bypass -File .\install-windows.ps1 -SourceDir . -Launch
-   ```
+> Le programme n'est pas signé : Windows peut afficher « Windows a protégé votre ordinateur ».
+> Cliquez sur *Informations complémentaires* puis *Exécuter quand même*.
 
 L'application s'installe pour l'utilisateur courant (`%LOCALAPPDATA%\Programs\OpenCloudRS`),
 sans droits administrateur, avec son raccourci dans le menu Démarrer et son entrée dans
 *Paramètres › Applications*, d'où on la désinstalle. Les fichiers synchronisés et les réglages
-sont conservés à la désinstallation.
+sont conservés à la désinstallation. Relancer l'installateur d'une version plus récente met
+l'application à jour ; `OpenCloudRS-Setup.exe /S` installe sans aucune question.
 
 Au premier lancement, saisissez l'adresse de votre serveur OpenCloud : la connexion se fait
 dans votre navigateur, l'application ne voit jamais votre mot de passe.
@@ -56,7 +55,7 @@ cargo +1.99.1-x86_64-pc-windows-gnu build --release
 .\scripts\install-windows.ps1 -Launch
 ```
 
-`scripts/package-release.ps1` fabrique le paquet d'une version ; pousser une étiquette `v*`
+`scripts/package-release.ps1` fabrique l'installateur et le paquet d'une version ; pousser une étiquette `v*`
 déclenche sa publication par GitHub Actions (`.github/workflows/release.yml`).
 
 ## Architecture
