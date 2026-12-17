@@ -50,6 +50,9 @@ impl SyncDb {
             PRAGMA foreign_keys = ON;
             PRAGMA busy_timeout = 5000;
             PRAGMA temp_store = MEMORY;
+            PRAGMA cache_size = -512;
+            PRAGMA mmap_size = 0;
+            PRAGMA wal_autocheckpoint = 100;
             ",
         )?;
         Self::migrate(&conn)?;
@@ -134,6 +137,39 @@ impl SyncDb {
             params![space_id, root_etag, now],
         )?;
         Ok(())
+    }
+
+    pub fn shrink_memory(&self) {
+        if let Ok(guard) = self.conn.lock() {
+            let _ = guard.execute_batch("PRAGMA wal_checkpoint(PASSIVE); PRAGMA shrink_memory;");
+        }
+    }
+
+    pub fn get_item(&self, space_id: &str, rel_path: &str) -> Result<Option<SyncedItem>> {
+        let guard = self.conn.lock().expect("db mutex poisoned");
+        let item = guard
+            .query_row(
+                "SELECT space_id, rel_path, is_dir, remote_id, etag, local_mtime, local_size, local_sha1, sync_state
+                 FROM items WHERE space_id = ?1 AND rel_path = ?2",
+                params![space_id, rel_path],
+                |row| {
+                    let is_dir_int: i64 = row.get(2)?;
+                    let size_int: i64 = row.get(6)?;
+                    Ok(SyncedItem {
+                        space_id: row.get(0)?,
+                        rel_path: row.get(1)?,
+                        is_dir: is_dir_int != 0,
+                        remote_id: row.get(3)?,
+                        etag: row.get(4)?,
+                        local_mtime: row.get(5)?,
+                        local_size: size_int.max(0) as u64,
+                        local_sha1: row.get(7)?,
+                        sync_state: row.get(8)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(item)
     }
 
     pub fn get_all_items(&self, space_id: &str) -> Result<HashMap<String, SyncedItem>> {

@@ -74,8 +74,8 @@ windows = { version = "0.58", features = [
 ] }
 
 [profile.release]
-lto = "thin"
+lto = "fat"
 codegen-units = 1
-opt-level = 3
+opt-level = "s"
 strip = true
 panic = "abort"

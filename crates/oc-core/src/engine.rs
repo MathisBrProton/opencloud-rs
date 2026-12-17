@@ -188,6 +188,8 @@ impl SyncEngine {
             s.last_error = None;
         });
 
+        self.db.shrink_memory();
+
         Ok(all_stats)
     }
 
@@ -468,7 +470,6 @@ impl SyncEngine {
             .unwrap_or_else(|| Arc::new(LocalSyncBackend::new(self.echo.clone())));
 
         let mut actions = Vec::new();
-        let baseline = self.db.get_all_items(&space.space_id)?;
 
         for ev in events {
             match ev.kind {
@@ -482,14 +483,15 @@ impl SyncEngine {
                     }
                     let meta = backend.local_meta(&space.local_path, &ev.rel_path).await?;
                     let Some(meta) = meta else { continue };
+                    let existing = self.db.get_item(&space.space_id, &ev.rel_path)?;
                     if meta.is_dir {
-                        if !baseline.contains_key(&ev.rel_path) {
+                        if existing.is_none() {
                             actions.push(SyncAction::CreateRemoteDir {
                                 rel_path: ev.rel_path,
                             });
                         }
                     } else {
-                        let base_etag = baseline.get(&ev.rel_path).map(|b| b.etag.clone());
+                        let base_etag = existing.map(|b| b.etag);
                         actions.push(SyncAction::UploadFile {
                             rel_path: ev.rel_path,
                             baseline_etag: base_etag,
@@ -497,7 +499,7 @@ impl SyncEngine {
                     }
                 }
                 CoalescedKind::Delete => {
-                    if baseline.contains_key(&ev.rel_path) {
+                    if self.db.get_item(&space.space_id, &ev.rel_path)?.is_some() {
                         actions.push(SyncAction::DeleteRemote {
                             rel_path: ev.rel_path,
                         });

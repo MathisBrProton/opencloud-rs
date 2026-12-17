@@ -111,6 +111,7 @@ pub fn spawn_tray_thread(runtime: Arc<DaemonRuntime>) {
 
             let mut msg = MSG::default();
             let mut last_ui_spawn: Option<std::time::Instant> = None;
+            let mut last_tray_state: Option<(bool, EngineState, bool)> = None;
 
             loop {
                 while let Ok(ev) = tray_rx.try_recv() {
@@ -168,27 +169,31 @@ pub fn spawn_tray_thread(runtime: Arc<DaemonRuntime>) {
                     }
                 }
 
-                // Refresh tooltip & icon based on latest snapshot
+                // Refresh tooltip & icon ONLY when state actually changes (avoids GDI handle churn).
                 let snap = runtime.status_rx.borrow().clone();
                 let has_account = runtime.config.blocking_read().account.is_some();
-                let (icon, tip) = if !has_account {
-                    (&icon_error, "OpenCloud RS — Non connecté")
-                } else {
-                    match snap.state {
-                        EngineState::Syncing => (&icon_sync, "OpenCloud RS — Synchronisation en cours..."),
-                        EngineState::Paused => (&icon_paused, "OpenCloud RS — En pause"),
-                        EngineState::Error => (&icon_error, "OpenCloud RS — Erreur de synchronisation"),
-                        EngineState::Idle => {
-                            if snap.sse_connected {
-                                (&icon_idle, "OpenCloud RS — Synchronisé (SSE temps réel actif)")
-                            } else {
-                                (&icon_idle, "OpenCloud RS — Synchronisé")
+                let cur_state = (has_account, snap.state, snap.sse_connected);
+                if last_tray_state != Some(cur_state) {
+                    last_tray_state = Some(cur_state);
+                    let (icon, tip) = if !has_account {
+                        (&icon_error, "OpenCloud RS — Non connecté")
+                    } else {
+                        match snap.state {
+                            EngineState::Syncing => (&icon_sync, "OpenCloud RS — Synchronisation en cours..."),
+                            EngineState::Paused => (&icon_paused, "OpenCloud RS — En pause"),
+                            EngineState::Error => (&icon_error, "OpenCloud RS — Erreur de synchronisation"),
+                            EngineState::Idle => {
+                                if snap.sse_connected {
+                                    (&icon_idle, "OpenCloud RS — Synchronisé (SSE temps réel actif)")
+                                } else {
+                                    (&icon_idle, "OpenCloud RS — Synchronisé")
+                                }
                             }
                         }
-                    }
-                };
-                let _ = tray.set_icon(Some(icon.clone()));
-                let _ = tray.set_tooltip(Some(tip));
+                    };
+                    let _ = tray.set_icon(Some(icon.clone()));
+                    let _ = tray.set_tooltip(Some(tip));
+                }
 
                 let ret = unsafe { GetMessageW(&mut msg, None, 0, 0) };
                 if ret.0 <= 0 || msg.message == WM_SHUTDOWN {
@@ -207,17 +212,17 @@ pub fn spawn_tray_thread(runtime: Arc<DaemonRuntime>) {
 
 #[cfg(windows)]
 fn build_badge_icon(rgb: [u8; 3]) -> tray_icon::Icon {
-    const W: u32 = 32;
-    const H: u32 = 32;
+    const W: u32 = 16;
+    const H: u32 = 16;
     let mut rgba = vec![0u8; (W * H * 4) as usize];
     for y in 0..H {
         for x in 0..W {
             let idx = ((y * W + x) * 4) as usize;
-            let dx = x as f32 - 15.5;
-            let dy = y as f32 - 15.5;
+            let dx = x as f32 - 7.5;
+            let dy = y as f32 - 7.5;
             let dist = (dx * dx + dy * dy).sqrt();
-            if dist <= 13.8 {
-                if (dist - 7.2).abs() <= 1.8 {
+            if dist <= 6.8 {
+                if (dist - 3.6).abs() <= 1.0 {
                     rgba[idx] = 255;
                     rgba[idx + 1] = 255;
                     rgba[idx + 2] = 255;
@@ -231,7 +236,7 @@ fn build_badge_icon(rgb: [u8; 3]) -> tray_icon::Icon {
             }
         }
     }
-    tray_icon::Icon::from_rgba(rgba, W, H).expect("valid 32x32 icon")
+    tray_icon::Icon::from_rgba(rgba, W, H).expect("valid 16x16 icon")
 }
 
 #[cfg(not(windows))]

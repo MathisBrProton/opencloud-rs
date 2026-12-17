@@ -148,13 +148,22 @@ impl DaemonRuntime {
         let status_tx = self.status_tx.clone();
         let cancel = self.app_cancel.child_token();
         let cancel_fwd = cancel.clone();
+        let db_trim = self.db.clone();
         tokio::spawn(async move {
+            let mut was_idle = false;
             loop {
                 tokio::select! {
                     _ = cancel_fwd.cancelled() => break,
                     res = eng_rx.changed() => {
                         if res.is_err() { break; }
-                        let _ = status_tx.send(eng_rx.borrow().clone());
+                        let snap = eng_rx.borrow().clone();
+                        let is_idle = snap.state == oc_core::engine::EngineState::Idle;
+                        let _ = status_tx.send(snap);
+                        if is_idle && !was_idle {
+                            db_trim.shrink_memory();
+                            crate::ipc::trim_working_set();
+                        }
+                        was_idle = is_idle;
                     }
                 }
             }

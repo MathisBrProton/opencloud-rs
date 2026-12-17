@@ -150,6 +150,18 @@ pub async fn query_status(port: u16) -> anyhow::Result<DaemonStatusReport> {
     }
 }
 
+pub fn trim_working_set() {
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::ProcessStatus::K32EmptyWorkingSet;
+        use windows::Win32::System::Threading::GetCurrentProcess;
+        // SAFETY: `GetCurrentProcess()` returns a valid pseudo-handle for the current process.
+        unsafe {
+            let _ = K32EmptyWorkingSet(GetCurrentProcess());
+        }
+    }
+}
+
 pub fn current_process_rss_mb() -> f64 {
     #[cfg(windows)]
     {

@@ -34,9 +34,9 @@ mod win_impl {
     use windows::Win32::Foundation::{CloseHandle, HANDLE, NTSTATUS, STATUS_SUCCESS, STATUS_UNSUCCESSFUL};
     use windows::Win32::Storage::CloudFilters::{
         CfConnectSyncRoot, CfConvertToPlaceholder, CfCreatePlaceholders, CfDehydratePlaceholder,
-        CfDisconnectSyncRoot, CfExecute, CfGetPlaceholderInfo, CfHydratePlaceholder,
-        CfRegisterSyncRoot, CfReportProviderProgress, CfSetInSyncState, CfSetPinState,
-        CfUnregisterSyncRoot, CF_CALLBACK_INFO, CF_CALLBACK_PARAMETERS,
+        CfDisconnectSyncRoot, CfExecute, CfGetPlaceholderInfo, CfGetSyncRootInfoByPath,
+        CfHydratePlaceholder, CfRegisterSyncRoot, CfReportProviderProgress, CfSetInSyncState,
+        CfSetPinState, CfUnregisterSyncRoot, CF_CALLBACK_INFO, CF_CALLBACK_PARAMETERS,
         CF_CALLBACK_REGISTRATION, CF_CALLBACK_TYPE_CANCEL_FETCH_DATA, CF_CALLBACK_TYPE_FETCH_DATA,
         CF_CALLBACK_TYPE_NONE, CF_CALLBACK_TYPE_NOTIFY_DEHYDRATE, CF_CALLBACK_TYPE_NOTIFY_RENAME,
         CF_CONNECT_FLAG_BLOCK_SELF_IMPLICIT_HYDRATION, CF_CONNECT_FLAG_REQUIRE_FULL_FILE_PATH,
@@ -53,7 +53,8 @@ mod win_impl {
         CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC, CF_PLACEHOLDER_CREATE_INFO,
         CF_PLACEHOLDER_INFO_BASIC, CF_POPULATION_POLICY, CF_POPULATION_POLICY_ALWAYS_FULL,
         CF_POPULATION_POLICY_MODIFIER_NONE, CF_REGISTER_FLAG_UPDATE, CF_SET_IN_SYNC_FLAG_NONE,
-        CF_SET_PIN_FLAG_NONE, CF_SYNC_POLICIES, CF_SYNC_REGISTRATION,
+        CF_SET_PIN_FLAG_NONE, CF_SYNC_POLICIES, CF_SYNC_REGISTRATION, CF_SYNC_ROOT_BASIC_INFO,
+        CF_SYNC_ROOT_INFO_BASIC,
     };
     use windows::Win32::Storage::FileSystem::{
         CreateFileW, GetFileAttributesW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
@@ -139,6 +140,23 @@ mod win_impl {
         Ok(())
     }
 
+    fn is_already_sync_root_win32(path: &Path) -> bool {
+        let path_h = HSTRING::from(path.as_os_str());
+        let mut basic = CF_SYNC_ROOT_BASIC_INFO::default();
+        let mut returned = 0u32;
+        // SAFETY: `path_h` and `basic` are valid for the synchronous `CfGetSyncRootInfoByPath` call.
+        unsafe {
+            CfGetSyncRootInfoByPath(
+                &path_h,
+                CF_SYNC_ROOT_INFO_BASIC,
+                &mut basic as *mut _ as *mut c_void,
+                std::mem::size_of::<CF_SYNC_ROOT_BASIC_INFO>() as u32,
+                Some(&mut returned),
+            )
+            .is_ok()
+        }
+    }
+
     pub fn register_sync_root(
         root_path: &Path,
         provider_id: &str,
@@ -154,6 +172,11 @@ mod win_impl {
             .strip_prefix(r"\\?\")
             .map(std::path::PathBuf::from)
             .unwrap_or(abs_root);
+
+        // Fast pure-Win32 check: avoids loading 30+ MB of WinRT DLLs when reusing an existing SyncRoot.
+        if is_already_sync_root_win32(&clean_str) {
+            return Ok(());
+        }
 
         if let Err(winrt_err) = try_register_winrt(&clean_str, provider_id, display_name) {
             tracing::warn!("WinRT StorageProviderSyncRootManager::Register fallback ({winrt_err}); using CfRegisterSyncRoot");

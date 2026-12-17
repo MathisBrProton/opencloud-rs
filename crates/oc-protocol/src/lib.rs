@@ -14,8 +14,8 @@ pub use error::{ProtocolError, Result};
 pub fn build_http_client() -> Result<reqwest::Client> {
     let client = reqwest::Client::builder()
         .user_agent(concat!("opencloud-rs/", env!("CARGO_PKG_VERSION")))
-        .pool_max_idle_per_host(16)
-        .pool_idle_timeout(Duration::from_secs(90))
+        .pool_max_idle_per_host(2)
+        .pool_idle_timeout(Duration::from_secs(30))
         .http2_keep_alive_interval(Duration::from_secs(20))
         .http2_keep_alive_timeout(Duration::from_secs(10))
         .http2_keep_alive_while_idle(true)
