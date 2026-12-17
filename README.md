@@ -1,37 +1,74 @@
-# opencloud-rs
+# OpenCloud RS
 
-Client desktop complet et natif en **Rust** pour **OpenCloud / oCIS**, conçu pour remplacer `opencloud-eu/desktop` (Qt/C++) avec :
+Client de synchronisation **OpenCloud** natif pour **Windows**, écrit en **Rust** : léger,
+rapide, et pensé pour s'intégrer à Windows 11 comme une application du système.
 
-- **Empreinte mémoire minimale** (~5–15 Mo de RAM en arrière-plan pour `opencloud-rs-app.exe` au lieu de ~167–260 Mo pour Qt6). L'interface graphique (`opencloud-rs-ui.exe`) ne charge sa mémoire OpenGL que lorsqu'elle est ouverte et la libère intégralement à la fermeture.
-- **Synchro temps réel < 500 ms** via le flux **Server-Sent Events** OpenCloud (`/ocs/v2.php/apps/notifications/api/v1/notifications/sse`) + **HTTP/2** persistant.
-- **Zéro bug sur les rafales** : watcher natif + coalescing/debounce par chemin (`Create + Delete` annulés) + détection des verrous Windows + écriture atomique.
-- **Parcours d'arbre ciblé par ETag** : vérifie l'ETag racine en 1 requête et ne descend que dans les dossiers modifiés.
-- **TUS 1.0.0** pour les gros fichiers avec reprise automatique sur coupure.
-- **Double backend** : synchronisation locale complète (`local`) ou **Windows Cloud Filter API (`vfs`)** natif (`cldapi.dll`).
-- **Expérience Desktop Windows complète** :
-  - `opencloud-rs-app.exe` : app Windows sans fenêtre console, instance unique, icône tray dynamique (Bleu/Cyan/Ambre/Rouge), clic gauche ouvre l'UI, menu contextuel complet en français.
-  - `opencloud-rs-ui.exe` : interface graphique native `eframe`/`egui` (Activité temps réel, Espaces + sélecteur de dossier + VFS, Partage rapide glisser-déposer, Connexion OIDC navigateur, Paramètres démarrage Windows & menu clic-droit Explorateur, éditeur `.syncignore`).
-  - `opencloud-rs.exe` : CLI complète (`probe`, `login`, `spaces`, `add-space`, `sync`, `daemon`, `ui`, `status`, `pause`, `resume`, `share --copy`, `autostart`, `context-menu`, `vfs`).
+> Projet personnel, non affilié à OpenCloud GmbH. Il peut cohabiter avec le client officiel
+> [OpenCloud Desktop](https://github.com/opencloud-eu/desktop) : on peut revenir à celui-ci à
+> tout moment.
 
-## Architecture du workspace
+## Fonctionnalités
+
+- **Fichiers à la demande** (Windows Cloud Files) : tout apparaît dans l'Explorateur, rien
+  n'occupe d'espace tant qu'on ne l'ouvre pas ; « Toujours conserver » et « Libérer de
+  l'espace » comme avec OneDrive. Ou bien synchronisation complète sur le disque.
+- **Temps réel** : les changements du serveur arrivent par son flux d'événements, ceux du PC
+  par la surveillance du disque ; une vérification complète passe en filet de sécurité.
+- **Conflits réglés clairement** : les deux versions côte à côte, puis « Les deux », « Ma
+  version » ou « La version du serveur ». Rien n'est perdu.
+- **Récupération** : versions précédentes d'un fichier et corbeille du serveur, depuis
+  l'application ou le clic droit de l'Explorateur.
+- **Partage** : lien public avec droits (lecture, modification, dépôt), date d'expiration et
+  mot de passe.
+- **Notifications Windows** : conflit, suppression massive bloquée, espace plein, session
+  expirée ; un clic ouvre le bon écran.
+- **Fiabilité** : garde-fou contre les suppressions massives, reprise des gros envois (TUS),
+  vérification SHA-1 des fichiers reçus, aucun envoi d'une copie de conflit.
+- **Mises à jour automatiques** depuis les versions publiées ici (paquet vérifié par SHA-256).
+- **Interface Windows 11** : polices et icônes du système, mode clair ou sombre et couleur
+  d'accent de Windows.
+
+## Installation
+
+1. Téléchargez `opencloud-rs-windows-x64.zip` depuis la
+   [dernière version](https://github.com/MathisBrProton/opencloud-rs/releases/latest) et
+   décompressez-le.
+2. Dans le dossier décompressé, lancez :
+
+   ```powershell
+   powershell -NoProfile -ExecutionPolicy Bypass -File .\install-windows.ps1 -SourceDir . -Launch
+   ```
+
+L'application s'installe pour l'utilisateur courant (`%LOCALAPPDATA%\Programs\OpenCloudRS`),
+sans droits administrateur, avec son raccourci dans le menu Démarrer et son entrée dans
+*Paramètres › Applications*, d'où on la désinstalle. Les fichiers synchronisés et les réglages
+sont conservés à la désinstallation.
+
+Au premier lancement, saisissez l'adresse de votre serveur OpenCloud : la connexion se fait
+dans votre navigateur, l'application ne voit jamais votre mot de passe.
+
+## Compiler
+
+Chaîne Rust `1.99.1-x86_64-pc-windows-gnu` et `windres` (MinGW-w64) dans le `PATH` :
+
+```powershell
+cargo +1.99.1-x86_64-pc-windows-gnu build --release
+.\scripts\install-windows.ps1 -Launch
+```
+
+`scripts/package-release.ps1` fabrique le paquet d'une version ; pousser une étiquette `v*`
+déclenche sa publication par GitHub Actions (`.github/workflows/release.yml`).
+
+## Architecture
 
 | Crate | Rôle |
 |---|---|
-| `oc-protocol` | WebFinger, OIDC PKCE (`OpenCloudDesktop`), trousseau OS (`keyring`), Capabilities, LibreGraph Spaces, WebDAV, TUS 1.0.0, SSE |
-| `oc-core` | Journal SQLite WAL, `ActivityLog`, `.syncignore`, watcher + coalescer, gestion conflits, planner 3-way, `SyncEngine`, intégration Windows (Registre/Presse-papiers) |
-| `oc-vfs-win` | Intégration native Windows Cloud Filter API (`CfRegisterSyncRoot`, `CfConnectSyncRoot`, `FETCH_DATA` streaming, déshydratation, pin states) |
-| `oc-daemon` | `opencloud-rs-app.exe` (app desktop arrière-plan + tray) & `opencloud-rs.exe` (CLI) |
-| `oc-ui` | `opencloud-rs-ui.exe` (interface graphique native `eframe`/`egui`) |
-
-## Build & Installation Windows
-
-```powershell
-# Compiler en release
-cargo +1.99.1-x86_64-pc-windows-gnu build --release
-
-# Installer dans %LOCALAPPDATA%\Programs\OpenCloudRS + raccourci Menu Démarrer
-.\scripts\install-windows.ps1 -AddToPath -Launch
-```
+| `oc-protocol` | WebFinger, OIDC PKCE, trousseau Windows, LibreGraph (espaces, partages), WebDAV, TUS, SSE, versions et corbeille, mises à jour |
+| `oc-core` | Journal SQLite, moteur de synchronisation (planification à trois voies), surveillance du disque, règles d'exclusion, conflits, alertes, intégration Windows |
+| `oc-vfs-win` | Fichiers à la demande via l'API Cloud Files de Windows |
+| `oc-thumb-win` | Miniatures de l'Explorateur pour les fichiers non téléchargés |
+| `oc-daemon` | Service d'arrière-plan avec icône de notification (`opencloud-rs-app.exe`) et ligne de commande (`opencloud-rs.exe`) |
+| `oc-ui` | Fenêtre de l'application (`opencloud-rs-ui.exe`, `egui`) |
 
 ## Tests & Qualité
 
