@@ -745,18 +745,7 @@ async fn execute_action_detached(
             from_rel_path,
             to_rel_path,
         } => {
-            if let Some((parent, _)) = to_rel_path.rsplit_once('/') {
-                let mut acc = String::new();
-                for seg in parent.split('/') {
-                    if !acc.is_empty() {
-                        acc.push('/');
-                    }
-                    acc.push_str(seg);
-                    if db.get_item(&space.space_id, &acc)?.is_none() {
-                        let _ = mkcol(http, &token, &space.dav_url, &acc).await;
-                    }
-                }
-            }
+            ensure_remote_parents(http, db, &token, space, &to_rel_path).await?;
 
             match move_item(http, &token, &space.dav_url, &from_rel_path, &to_rel_path, true).await
             {
@@ -888,19 +877,10 @@ async fn execute_action_detached(
                 .unwrap_or_else(|| chrono::Utc::now().timestamp());
             let sha1 = sha1_file(&full_path).await?;
 
-            // Ensure parent directories exist remotely if uploading a nested path via fast-path.
-            if let Some((parent, _)) = rel_path.rsplit_once('/') {
-                let mut acc = String::new();
-                for seg in parent.split('/') {
-                    if !acc.is_empty() {
-                        acc.push('/');
-                    }
-                    acc.push_str(seg);
-                    let _ = mkcol(http, &token, &space.dav_url, &acc).await;
-                }
-            }
+            // Ensure parent directories exist remotely, skipping those already tracked in SQLite.
+            ensure_remote_parents(http, db, &token, space, &rel_path).await?;
 
-            let upload_res = if size > tus_threshold_bytes {
+            let mut upload_res = if size > tus_threshold_bytes {
                 upload_tus(
                     http,
                     &token,
@@ -925,6 +905,26 @@ async fn execute_action_detached(
                 )
                 .await
             };
+
+            // Fallback: if remote parent was deleted out-of-band (409), recreate parents and retry once.
+            if matches!(
+                upload_res,
+                Err(oc_protocol::ProtocolError::HttpStatus { status: 409, .. })
+            ) && size <= tus_threshold_bytes
+            {
+                force_create_remote_parents(http, &token, &space.dav_url, &rel_path).await;
+                upload_res = upload_put(
+                    http,
+                    &token,
+                    &space.dav_url,
+                    &rel_path,
+                    &full_path,
+                    mtime,
+                    Some(&sha1),
+                    baseline_etag.as_deref(),
+                )
+                .await;
+            }
 
             match upload_res {
                 Ok(maybe_etag) => {
@@ -1059,6 +1059,61 @@ async fn execute_action_detached(
     }
 
     Ok(())
+}
+
+async fn ensure_remote_parents(
+    http: &reqwest::Client,
+    db: &SyncDb,
+    token: &str,
+    space: &SpaceSyncConfig,
+    rel_path: &str,
+) -> Result<()> {
+    let Some((parent, _)) = rel_path.rsplit_once('/') else {
+        return Ok(());
+    };
+    let mut acc = String::new();
+    for seg in parent.split('/') {
+        if !acc.is_empty() {
+            acc.push('/');
+        }
+        acc.push_str(seg);
+        if db.get_item(&space.space_id, &acc)?.is_some() {
+            continue;
+        }
+        if mkcol(http, token, &space.dav_url, &acc).await.is_ok() {
+            let _ = db.upsert_item(&SyncedItem {
+                space_id: space.space_id.clone(),
+                rel_path: acc.clone(),
+                is_dir: true,
+                remote_id: String::new(),
+                etag: String::new(),
+                local_mtime: 0,
+                local_size: 0,
+                local_sha1: None,
+                sync_state: "synced".into(),
+            });
+        }
+    }
+    Ok(())
+}
+
+async fn force_create_remote_parents(
+    http: &reqwest::Client,
+    token: &str,
+    dav_url: &str,
+    rel_path: &str,
+) {
+    let Some((parent, _)) = rel_path.rsplit_once('/') else {
+        return;
+    };
+    let mut acc = String::new();
+    for seg in parent.split('/') {
+        if !acc.is_empty() {
+            acc.push('/');
+        }
+        acc.push_str(seg);
+        let _ = mkcol(http, token, dav_url, &acc).await;
+    }
 }
 
 /// Circuit breaker preventing accidental mass remote deletion if local files/placeholders vanish.

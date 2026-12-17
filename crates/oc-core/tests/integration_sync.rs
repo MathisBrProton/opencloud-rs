@@ -45,6 +45,7 @@ struct MockServerInner {
     tus_sessions: HashMap<String, TusSession>,
     propfind_paths: Vec<String>,
     etag_seq: u64,
+    mkcol_count: usize,
     move_count: usize,
     put_count: usize,
     inject_tus_patch_fail_once: bool,
@@ -130,6 +131,7 @@ impl MockState {
                 tus_sessions: HashMap::new(),
                 propfind_paths: Vec::new(),
                 etag_seq: 0,
+                mkcol_count: 0,
                 move_count: 0,
                 put_count: 0,
                 inject_tus_patch_fail_once: false,
@@ -344,6 +346,7 @@ async fn handle_dav(
 
     if method.as_str() == "MKCOL" {
         let mut inner = state.inner.lock().unwrap();
+        inner.mkcol_count += 1;
         inner.mkdir(&rel_path);
         return StatusCode::CREATED.into_response();
     }
@@ -808,4 +811,37 @@ async fn test_local_rename_and_folder_move_uses_webdav_move() {
 
     cancel.cancel();
     let _ = handle.await;
+}
+
+#[tokio::test]
+async fn test_bench_nested_small_files_upload() {
+    let (mock, url) = MockState::start().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let payload = vec![b'x'; 2048];
+    for m in 0..10 {
+        let dir = tmp.path().join(format!("project/src/mod_{m:02}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in 0..50 {
+            std::fs::write(dir.join(format!("file_{f:02}.txt")), &payload).unwrap();
+        }
+    }
+
+    let engine = make_engine(&url, tmp.path(), 10_000_000);
+    let t0 = Instant::now();
+    let stats = engine.sync_all_once(false).await.unwrap();
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    let (mkcols, puts, propfinds, file_count) = {
+        let inner = mock.inner.lock().unwrap();
+        let files_only = inner.files.iter().filter(|(k, v)| !k.is_empty() && !v.is_dir).count();
+        (inner.mkcol_count, inner.put_count, inner.propfind_paths.len(), files_only)
+    };
+    let files_per_sec = 500.0 / (elapsed_ms / 1000.0).max(0.0001);
+    let total_http = mkcols + puts + propfinds;
+    eprintln!(
+        "BENCH 500 nested files (2KB): elapsed={elapsed_ms:.1}ms ({files_per_sec:.1} files/s) mkcol={mkcols} put={puts} propfind={propfinds} total_http={total_http} actions={}",
+        stats[0].actions_executed
+    );
+    assert_eq!(file_count, 500);
+    assert!(mkcols <= 15, "expected <= 15 MKCOLs after deduplication, got {mkcols}");
 }
