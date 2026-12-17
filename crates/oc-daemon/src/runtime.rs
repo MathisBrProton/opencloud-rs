@@ -143,9 +143,13 @@ impl DaemonRuntime {
         .with_data_client(data_http.clone(), http3_active);
 
         // The Explorer menu follows the synced folders (it only shows inside them).
-        if oc_core::win_integration::is_context_menu_installed() {
+        // Rewritten once per run, then only when the folders change (each rewrite makes
+        // Explorer reload its menus).
+        static MENU_ROOTS: std::sync::Mutex<Option<Vec<PathBuf>>> = std::sync::Mutex::new(None);
+        let roots: Vec<PathBuf> = cfg.spaces.iter().map(|s| s.local_path.clone()).collect();
+        let changed = MENU_ROOTS.lock().unwrap().replace(roots.clone()).as_ref() != Some(&roots);
+        if changed && oc_core::win_integration::is_context_menu_installed() {
             if let Some(cli) = std::env::current_exe().ok().map(|p| p.with_file_name("opencloud-rs.exe")).filter(|p| p.exists()) {
-                let roots: Vec<PathBuf> = cfg.spaces.iter().map(|s| s.local_path.clone()).collect();
                 if let Err(e) = oc_core::win_integration::set_context_menu(true, &cli, &roots) {
                     tracing::warn!("Explorer menu not updated: {e}");
                 }

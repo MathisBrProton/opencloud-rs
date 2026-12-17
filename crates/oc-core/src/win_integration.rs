@@ -159,6 +159,9 @@ mod win {
             }
         }
         let Some(condition) = applies_to(roots).filter(|_| enabled) else {
+            unsafe {
+                SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
+            }
             return Ok(());
         };
         let icon_val = format!("\"{}\",0", cli_exe.display());
@@ -168,6 +171,10 @@ mod win {
             set_hkcu_named_sz(&key, "Icon", &icon_val)?;
             set_hkcu_named_sz(&key, "AppliesTo", &condition)?;
             set_hkcu_default_sz(&format!(r"{key}\command"), &e.command)?;
+        }
+        // Explorer keeps the menus it read: tell it they changed.
+        unsafe {
+            SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
         }
         Ok(())
     }
