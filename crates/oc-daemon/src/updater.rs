@@ -66,18 +66,24 @@ async fn check_and_install(rt: &Arc<DaemonRuntime>) -> Result<()> {
 
 /// Waits (at most `IDLE_WAIT`) until no pass runs and nothing is transferred.
 async fn wait_until_quiet(rt: &DaemonRuntime) {
-    let mut rx = rt.status_rx.clone();
+    wait_quiet(rt.status_rx.clone(), IDLE_WAIT).await;
+}
+
+/// Whether the wait ended because things are quiet (false: timed out or engine gone).
+async fn wait_quiet(mut rx: tokio::sync::watch::Receiver<oc_core::engine::EngineSnapshot>, max: Duration) -> bool {
     let quiet = |s: &oc_core::engine::EngineSnapshot| {
         matches!(s.state, EngineState::Idle | EngineState::Paused) && s.active_transfers == 0
     };
-    let _ = tokio::time::timeout(IDLE_WAIT, async {
+    tokio::time::timeout(max, async {
         while !quiet(&rx.borrow_and_update().clone()) {
             if rx.changed().await.is_err() {
-                return;
+                return false;
             }
         }
+        true
     })
-    .await;
+    .await
+    .unwrap_or(false)
 }
 
 async fn install(rt: &DaemonRuntime, release: &ReleaseInfo, token: Option<&str>) -> Result<()> {
@@ -108,6 +114,9 @@ async fn install(rt: &DaemonRuntime, release: &ReleaseInfo, token: Option<&str>)
         .arg(&unpacked)
         .args(["-Update", "-Launch"]);
     detach(&mut cmd);
+    // Its output: the only trace if it fails once this app has stopped.
+    let log = std::fs::File::create(dir.join("install.log")).context("journal de l'installation")?;
+    cmd.stdout(log.try_clone()?).stderr(log).stdin(std::process::Stdio::null());
     cmd.spawn().context("lancement de l'installation")?;
     Ok(())
 }
@@ -122,9 +131,12 @@ fn detach(cmd: &mut std::process::Command) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
+        // CREATE_NO_WINDOW alone: with DETACHED_PROCESS as well, PowerShell exits at once
+        // without running the script (seen on Windows 11), and the update never installs.
+        // The installer outlives this app anyway: it is not in a job that kills its children.
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        cmd.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
     }
     #[cfg(not(windows))]
     let _ = cmd;
@@ -145,4 +157,25 @@ async fn expand(zip: &Path, dest: &Path) -> Result<()> {
         anyhow::bail!("décompression du paquet : {}", String::from_utf8_lossy(&out.stderr));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod quiet_tests {
+    use super::*;
+    use oc_core::engine::EngineSnapshot;
+
+    fn snap(state: EngineState, transfers: usize) -> EngineSnapshot {
+        EngineSnapshot { state, active_transfers: transfers, ..Default::default() }
+    }
+
+    #[tokio::test]
+    async fn quiet_at_once_or_after_the_pass() {
+        let (tx, rx) = tokio::sync::watch::channel(snap(EngineState::Idle, 0));
+        assert!(wait_quiet(rx.clone(), Duration::from_secs(1)).await);
+        tx.send(snap(EngineState::Syncing, 2)).unwrap();
+        let waiting = tokio::spawn(wait_quiet(rx, Duration::from_secs(5)));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        tx.send(snap(EngineState::Idle, 0)).unwrap();
+        assert!(waiting.await.unwrap());
+    }
 }

@@ -169,12 +169,19 @@ async fn handle_request(rt: &Arc<DaemonRuntime>, req: IpcRequest) -> IpcResponse
                 },
             }
         }
-        IpcRequest::ReloadConfig => match rt.start_or_reload_engine().await {
-            Ok(()) => IpcResponse::Ok,
-            Err(e) => IpcResponse::Error {
-                message: e.to_string(),
-            },
-        },
+        IpcRequest::ReloadConfig => {
+            let was_enabled = rt.config.read().await.update.enabled;
+            let res = rt.start_or_reload_engine().await;
+            // Automatic installs just turned on: a version already found is installed now,
+            // not at the next check 12 hours later.
+            if !was_enabled && rt.config.read().await.update.enabled && rt.update_status.lock().unwrap().available.is_some() {
+                rt.update_now.notify_one();
+            }
+            match res {
+                Ok(()) => IpcResponse::Ok,
+                Err(e) => IpcResponse::Error { message: e.to_string() },
+            }
+        }
         IpcRequest::CheckUpdate => {
             rt.update_now.notify_one();
             IpcResponse::Ok
