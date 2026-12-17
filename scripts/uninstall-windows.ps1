@@ -53,6 +53,10 @@ if (Test-Path $cli) {
 
 # 3. Raccourci, entrée « Applications installées », PATH.
 Step "Retrait du raccourci du menu Démarrer" { Remove-Item $shortcut -Force -ErrorAction SilentlyContinue }
+Step "Retrait de l'identité des notifications et du lien opencloud-rs:" {
+    Remove-Item "HKCU:\Software\Classes\AppUserModelId\OpenCloudRS" -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item "HKCU:\Software\Classes\opencloud-rs" -Recurse -Force -ErrorAction SilentlyContinue
+}
 Step "Retrait de l'entrée « Applications installées »" { Remove-Item $uninstallKey -Recurse -Force -ErrorAction SilentlyContinue }
 Step "Retrait du dossier d'installation du PATH" {
     $userPath = [Environment]::GetEnvironmentVariable("Path", "User")

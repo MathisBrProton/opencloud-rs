@@ -1,0 +1,58 @@
+# Builds and publishes a release when a version tag is pushed (git tag v0.2.0 && git push origin v0.2.0):
+# lint and tests, then the Windows package and its SHA-256, attached to a GitHub release.
+# Installed apps find it through their automatic updates.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    env:
+      TOOLCHAIN: 1.99.1-x86_64-pc-windows-gnu
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: MinGW (linker and windres)
+        id: msys2
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          install: mingw-w64-x86_64-gcc mingw-w64-x86_64-binutils
+
+      - name: Rust toolchain
+        shell: pwsh
+        run: |
+          "${{ steps.msys2.outputs.msys2-location }}\mingw64\bin" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+          rustup toolchain install $env:TOOLCHAIN --profile minimal --component clippy
+
+      - name: Version matches the tag
+        shell: pwsh
+        run: |
+          $v = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          if ("v$v" -ne "${{ github.ref_name }}") { throw "Cargo.toml says $v, tag is ${{ github.ref_name }}" }
+
+      - name: Lint and tests (without the live-server scenarios)
+        shell: pwsh
+        run: |
+          cargo +$env:TOOLCHAIN clippy --workspace --all-targets -- -D warnings
+          cargo +$env:TOOLCHAIN test --workspace
+
+      - name: Build and package
+        shell: pwsh
+        run: |
+          cargo +$env:TOOLCHAIN build --release
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package-release.ps1
+
+      - name: Publish the release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${{ github.ref_name }}" dist/opencloud-rs-windows-x64.zip dist/SHA256SUMS.txt `
+            --title "OpenCloud RS ${{ github.ref_name }}" --generate-notes

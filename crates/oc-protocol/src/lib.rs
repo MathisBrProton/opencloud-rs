@@ -2,8 +2,10 @@ pub mod auth;
 pub mod capabilities;
 pub mod error;
 pub mod graph;
+pub mod recovery;
 pub mod sse;
 pub mod tus;
+pub mod update;
 pub mod webdav;
 
 use std::sync::{OnceLock, RwLock};

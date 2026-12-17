@@ -517,3 +517,80 @@ async fn e2e_syncignore_edit_applies_without_restart() {
     }
     assert!(remote.get("mots de passe.secret").await.is_none(), "ignored file uploaded");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs the OpenCloud test server: testenv/run-tests.ps1"]
+async fn earlier_versions_and_deleted_files_come_back() {
+    use oc_protocol::recovery::*;
+    let remote = Remote::new_space("recovery").await;
+    remote.put("Docs/a.txt", b"version 1").await;
+    remote.put("Docs/a.txt", b"version 2").await;
+    remote.put("Docs/a.txt", b"version 3 actuelle").await;
+    remote.put("Docs/b.txt", b"sera supprime").await;
+    let c = Client::new(&remote);
+    c.settle().await;
+    let (http, tok) = (&remote.http, remote.auth.as_str());
+    let id = remote.file_id("Docs/a.txt").await.unwrap();
+
+    // Versions: the two earlier ones, newest first, readable without restoring.
+    let versions = list_versions(http, tok, &remote.dav, &id).await.unwrap();
+    assert_eq!(versions.len(), 2, "{versions:?}");
+    assert_eq!(versions[0].size, 9);
+    let mut old = Vec::new();
+    download_version(http, tok, &remote.dav, &id, &versions[1].key, &mut old).await.unwrap();
+    assert_eq!(old, b"version 1");
+
+    // Restoring one makes it current; the replaced content is kept as a version.
+    restore_version(http, tok, &remote.dav, &id, &versions[1].key, "Docs/a.txt").await.unwrap();
+    assert_eq!(remote.get("Docs/a.txt").await.unwrap(), b"version 1");
+    let mut kept = Vec::new();
+    for v in list_versions(http, tok, &remote.dav, &id).await.unwrap() {
+        let mut b = Vec::new();
+        download_version(http, tok, &remote.dav, &id, &v.key, &mut b).await.unwrap();
+        kept.push(b);
+    }
+    assert!(kept.contains(&b"version 3 actuelle".to_vec()), "replaced content kept as a version");
+    c.settle().await;
+    assert_eq!(std::fs::read(c.dir.path().join("Docs/a.txt")).unwrap(), b"version 1");
+
+    // Deleted here, found in the server trash bin, put back where it was.
+    std::fs::remove_file(c.dir.path().join("Docs/b.txt")).unwrap();
+    c.settle().await;
+    assert!(remote.get("Docs/b.txt").await.is_none());
+    let trash = list_trash(http, tok, &remote.dav, &remote.space_id).await.unwrap();
+    let item = trash.iter().find(|t| t.original_location == "Docs/b.txt").expect("in the trash bin");
+    assert!(!item.is_dir);
+    assert!(item.deleted_unix > 0);
+    restore_trash_item(http, tok, &remote.dav, &remote.space_id, &item.key, "Docs/b.txt").await.unwrap();
+    c.settle().await;
+    assert_eq!(std::fs::read(c.dir.path().join("Docs/b.txt")).unwrap(), b"sera supprime");
+
+    // Restoring onto an existing file is refused, never overwrites.
+    std::fs::remove_file(c.dir.path().join("Docs/b.txt")).unwrap();
+    c.settle().await;
+    remote.put("Docs/b.txt", b"nouveau").await;
+    let trash = list_trash(http, tok, &remote.dav, &remote.space_id).await.unwrap();
+    let item = trash.iter().find(|t| t.original_location == "Docs/b.txt").unwrap();
+    assert!(restore_trash_item(http, tok, &remote.dav, &remote.space_id, &item.key, "Docs/b.txt").await.is_err());
+    assert_eq!(remote.get("Docs/b.txt").await.unwrap(), b"nouveau");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs the OpenCloud test server: testenv/run-tests.ps1"]
+async fn share_links_with_password_expiry_and_edit_rights() {
+    use oc_protocol::graph::{create_public_link_with, LinkAccess, LinkOptions};
+    let remote = Remote::new_space("links").await;
+    remote.put("Docs/a.txt", b"partage").await;
+    let base = server_url();
+    let expire = (chrono::Utc::now() + chrono::Duration::days(7)).format("%Y-%m-%d").to_string();
+    for (path, access) in [("Docs/a.txt", LinkAccess::Read), ("Docs", LinkAccess::Edit), ("Docs", LinkAccess::Upload)] {
+        let opts = LinkOptions { access, password: Some("Motdepasse-Solide-42!".into()), expire_date: Some(expire.clone()) };
+        let url = create_public_link_with(&remote.http, &base, &remote.auth, &remote.space_id, path, &opts)
+            .await
+            .unwrap_or_else(|e| panic!("{access:?} link on {path}: {e}"));
+        assert!(url.starts_with("https://"), "{url}");
+    }
+    // Wrong expiry format: refused by the server, reported as an error.
+    let bad = LinkOptions { expire_date: Some("demain".into()), ..Default::default() };
+    assert!(create_public_link_with(&remote.http, &base, &remote.auth, &remote.space_id, "Docs/a.txt", &bad).await.is_err());
+}

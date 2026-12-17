@@ -112,6 +112,7 @@ async fn handle_request(rt: &Arc<DaemonRuntime>, req: IpcRequest) -> IpcResponse
                 recent_activity,
                 conflicts,
                 performance: cfg.performance,
+                update: rt.update_status.lock().unwrap().clone(),
             };
             IpcResponse::Status(Box::new(report))
         }
@@ -127,14 +128,36 @@ async fn handle_request(rt: &Arc<DaemonRuntime>, req: IpcRequest) -> IpcResponse
             }
             IpcResponse::Ok
         }
-        IpcRequest::ResolveConflict { id } => match rt.db.resolve_conflict(id) {
+        IpcRequest::ResolveConflict { id, choice } => match rt.resolve_conflict(id, choice).await {
             Ok(()) => IpcResponse::Ok,
             Err(e) => IpcResponse::Error {
                 message: e.to_string(),
             },
         },
-        IpcRequest::CreateShare { local_path } => {
-            match rt.create_share_for_path(&local_path).await {
+        IpcRequest::ListVersions { local_path } => match rt.list_versions(&local_path).await {
+            Ok(items) => IpcResponse::Versions { items },
+            Err(e) => IpcResponse::Error { message: format!("{e:#}") },
+        },
+        IpcRequest::OpenVersion { local_path, key } => match rt.open_version(&local_path, &key).await {
+            Ok(path) => IpcResponse::Path { path: path.display().to_string() },
+            Err(e) => IpcResponse::Error { message: format!("{e:#}") },
+        },
+        IpcRequest::RestoreVersion { local_path, key } => match rt.restore_version(&local_path, &key).await {
+            Ok(()) => IpcResponse::Ok,
+            Err(e) => IpcResponse::Error { message: format!("{e:#}") },
+        },
+        IpcRequest::ListTrash { local_path } => match rt.list_trash(&local_path).await {
+            Ok(items) => IpcResponse::Trash { items },
+            Err(e) => IpcResponse::Error { message: format!("{e:#}") },
+        },
+        IpcRequest::RestoreTrash { local_path, key, original_location } => {
+            match rt.restore_trash(&local_path, &key, &original_location).await {
+                Ok(path) => IpcResponse::Path { path: path.display().to_string() },
+                Err(e) => IpcResponse::Error { message: format!("{e:#}") },
+            }
+        }
+        IpcRequest::CreateShare { local_path, options } => {
+            match rt.create_share_for_path(&local_path, options.unwrap_or_default()).await {
                 Ok(url) => IpcResponse::ShareLink { url },
                 Err(e) => IpcResponse::Error {
                     message: e.to_string(),
@@ -147,6 +170,10 @@ async fn handle_request(rt: &Arc<DaemonRuntime>, req: IpcRequest) -> IpcResponse
                 message: e.to_string(),
             },
         },
+        IpcRequest::CheckUpdate => {
+            rt.update_now.notify_one();
+            IpcResponse::Ok
+        }
         IpcRequest::Quit => {
             rt.app_cancel.cancel();
             IpcResponse::Ok

@@ -27,8 +27,10 @@ use crate::theme::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Activity,
+    Conflicts,
     Spaces,
     Share,
+    Recovery,
     Account,
     Settings,
 }
@@ -38,10 +40,22 @@ enum UiAsyncEvent {
     LoginResult(Result<String, String>),
     SpacesList(Result<Vec<SpaceInfo>, String>),
     ShareResult(Result<String, String>),
+    ConflictResult(Result<String, String>),
+    Versions(Result<Vec<oc_protocol::recovery::VersionInfo>, String>),
+    Trash(Result<Vec<oc_protocol::recovery::TrashItem>, String>),
+    /// Result of an action of the Recovery screen: message, or error.
+    RecoveryDone(Result<String, String>),
+}
+
+/// File through which a second launch (notification click, Explorer menu) asks the open
+/// window to show a screen: its command-line arguments, one per line.
+pub fn ui_request_path() -> PathBuf {
+    AppConfig::default_config_dir().join("ui-request")
 }
 
 pub struct OpenCloudApp {
     rt: tokio::runtime::Runtime,
+    pending_request: Arc<Mutex<Option<Vec<String>>>>,
     tab: Tab,
     config: AppConfig,
     status: Arc<Mutex<Option<DaemonStatusReport>>>,
@@ -62,12 +76,31 @@ pub struct OpenCloudApp {
     new_space_folder: String,
     new_space_vfs: bool,
 
+    // Conflicts tab: views rebuilt when the list of conflicts changes.
+    conflict_views: Vec<crate::conflicts::ConflictView>,
+    conflict_ids: Vec<i64>,
+    conflict_busy: bool,
+
+    // Recovery tab
+    versions_path: String,
+    versions: Vec<oc_protocol::recovery::VersionInfo>,
+    trash_folder: String,
+    trash: Vec<oc_protocol::recovery::TrashItem>,
+    trash_filter: String,
+    recovery_busy: bool,
+
     // Share tab
+    share_access: oc_protocol::graph::LinkAccess,
+    share_password: String,
+    share_expire: bool,
+    share_expire_date: String,
     share_file_input: String,
     last_share_link: Option<String>,
     share_busy: bool,
 
     // Settings tab
+    update_token_input: String,
+    update_token_saved: bool,
     autostart_enabled: bool,
     context_menu_enabled: bool,
     perf_debounce_ms: u64,
@@ -102,6 +135,7 @@ impl OpenCloudApp {
             Tab::Activity
         };
 
+        let pending_request = Arc::new(Mutex::new(Some(std::env::args().skip(1).collect::<Vec<_>>()).filter(|a| !a.is_empty())));
         let status = Arc::new(Mutex::new(None));
         let daemon_online = Arc::new(Mutex::new(false));
         let ipc_port = cfg.ipc_port;
@@ -110,6 +144,7 @@ impl OpenCloudApp {
         {
             let status_c = status.clone();
             let online_c = daemon_online.clone();
+            let request_c = pending_request.clone();
             let ui_ctx = cc.egui_ctx.clone();
             std::thread::Builder::new()
                 .name("ui-ipc-poll".into())
@@ -129,6 +164,10 @@ impl OpenCloudApp {
                                 *online_c.lock().unwrap() = false;
                             }
                         }
+                        if let Ok(text) = std::fs::read_to_string(ui_request_path()) {
+                            let _ = std::fs::remove_file(ui_request_path());
+                            *request_c.lock().unwrap() = Some(text.lines().map(str::to_string).collect());
+                        }
                         ui_ctx.request_repaint();
                         std::thread::sleep(Duration::from_secs(1));
                     }
@@ -141,6 +180,7 @@ impl OpenCloudApp {
 
         Self {
             rt,
+            pending_request,
             tab: initial_tab,
             perf_debounce_ms: cfg.performance.debounce_ms,
             perf_concurrency: cfg.performance.max_concurrent_transfers,
@@ -159,9 +199,24 @@ impl OpenCloudApp {
             selected_remote_idx: 0,
             new_space_folder: String::new(),
             new_space_vfs: false,
+            conflict_views: Vec::new(),
+            conflict_ids: Vec::new(),
+            conflict_busy: false,
+            versions_path: String::new(),
+            versions: Vec::new(),
+            trash_folder: String::new(),
+            trash: Vec::new(),
+            trash_filter: String::new(),
+            recovery_busy: false,
+            share_access: Default::default(),
+            share_password: String::new(),
+            share_expire: false,
+            share_expire_date: (chrono::Local::now() + chrono::Duration::days(7)).format("%Y-%m-%d").to_string(),
             share_file_input: String::new(),
             last_share_link: None,
             share_busy: false,
+            update_token_input: String::new(),
+            update_token_saved: oc_protocol::update::load_token().is_some(),
             autostart_enabled: is_autostart_enabled(),
             context_menu_enabled: is_context_menu_installed(),
             syncignore_space_idx: 0,
@@ -242,6 +297,40 @@ impl OpenCloudApp {
                     }
                     Err(e) => self.banner_msg = Some((format!("Impossible de lister les Spaces : {e}"), true)),
                 },
+                UiAsyncEvent::ConflictResult(res) => {
+                    self.conflict_busy = false;
+                    self.conflict_ids.clear(); // rebuilt from the next status
+                    self.banner_msg = Some(match res {
+                        Ok(msg) => (msg, false),
+                        Err(e) => (format!("Conflit non résolu : {e}"), true),
+                    });
+                }
+                UiAsyncEvent::Versions(res) => {
+                    self.recovery_busy = false;
+                    match res {
+                        Ok(v) => {
+                            if v.is_empty() {
+                                self.banner_msg = Some(("Aucune version précédente pour ce fichier.".into(), false));
+                            }
+                            self.versions = v;
+                        }
+                        Err(e) => self.banner_msg = Some((format!("Versions indisponibles : {e}"), true)),
+                    }
+                }
+                UiAsyncEvent::Trash(res) => {
+                    self.recovery_busy = false;
+                    match res {
+                        Ok(t) => self.trash = t,
+                        Err(e) => self.banner_msg = Some((format!("Corbeille indisponible : {e}"), true)),
+                    }
+                }
+                UiAsyncEvent::RecoveryDone(res) => {
+                    self.recovery_busy = false;
+                    self.banner_msg = Some(match res {
+                        Ok(m) => (m, false),
+                        Err(e) => (e, true),
+                    });
+                }
                 UiAsyncEvent::ShareResult(res) => {
                     self.share_busy = false;
                     match res {
@@ -254,6 +343,43 @@ impl OpenCloudApp {
                     }
                 }
             }
+        }
+    }
+
+    /// Shows the screen asked for on the command line (`opencloud-rs:conflicts`,
+    /// `--versions <file>`, `--trash <folder>`, `--share <file>`).
+    fn apply_request(&mut self, args: &[String]) {
+        let arg = |flag: &str| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).cloned();
+        match args.first().map(String::as_str) {
+            Some("opencloud-rs:conflicts") => self.tab = Tab::Conflicts,
+            Some("opencloud-rs:activity") => self.tab = Tab::Activity,
+            Some("opencloud-rs:account") => self.tab = Tab::Account,
+            _ => {}
+        }
+        if let Some(p) = arg("--versions") {
+            self.tab = Tab::Recovery;
+            self.versions_path = p;
+            self.load_versions();
+        }
+        if let Some(p) = arg("--trash") {
+            self.tab = Tab::Recovery;
+            // The synced folder holding the given folder.
+            let canon = std::fs::canonicalize(&p).unwrap_or_else(|_| PathBuf::from(&p));
+            if let Some(sp) = self.config.spaces.iter().find(|s| {
+                std::fs::canonicalize(&s.local_path).is_ok_and(|root| canon.starts_with(root))
+            }) {
+                self.trash_folder = sp.local_path.display().to_string();
+                self.trash_filter = canon
+                    .strip_prefix(std::fs::canonicalize(&sp.local_path).unwrap_or_default())
+                    .map(|r| r.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_default();
+                self.load_trash();
+            }
+        }
+        if let Some(p) = arg("--share") {
+            self.tab = Tab::Share;
+            self.share_file_input = p;
+            self.last_share_link = None;
         }
     }
 
@@ -278,6 +404,10 @@ impl OpenCloudApp {
 impl eframe::App for OpenCloudApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.process_async_events();
+        let request = self.pending_request.lock().unwrap().take();
+        if let Some(args) = request {
+            self.apply_request(&args);
+        }
 
         // Handle dropped files anywhere on the Share tab
         let dropped: Vec<PathBuf> = ctx.input(|i| {
@@ -309,8 +439,10 @@ impl eframe::App for OpenCloudApp {
 
                 for (t, label) in [
                     (Tab::Activity, "Activité"),
+                    (Tab::Conflicts, "Conflits"),
                     (Tab::Spaces, "Espaces"),
-                    (Tab::Share, "Partage rapide"),
+                    (Tab::Share, "Partage"),
+                    (Tab::Recovery, "Récupération"),
                     (Tab::Account, "Compte"),
                     (Tab::Settings, "Paramètres"),
                 ] {
@@ -375,8 +507,10 @@ impl eframe::App for OpenCloudApp {
 
             match self.tab {
                 Tab::Activity => self.ui_activity(ui, online, report_opt.as_ref()),
+                Tab::Conflicts => self.ui_conflicts(ui, report_opt.as_ref()),
                 Tab::Spaces => self.ui_spaces(ui),
                 Tab::Share => self.ui_share(ui),
+                Tab::Recovery => self.ui_recovery(ui),
                 Tab::Account => self.ui_account(ui),
                 Tab::Settings => self.ui_settings(ui),
             }
@@ -481,15 +615,16 @@ impl OpenCloudApp {
         if !r.conflicts.is_empty() {
             ui.add_space(8.0);
             card_frame().show(ui, |ui| {
-                ui.label(RichText::new("Conflits détectés").color(AMBER).strong());
-                for c in &r.conflicts {
-                    ui.horizontal(|ui| {
-                        ui.label(format!("{} → {} ({})", c.rel_path, c.conflict_path, c.reason));
-                        if ui.small_button("Marquer résolu").clicked() {
-                            self.send_daemon_fire_and_forget(IpcRequest::ResolveConflict { id: c.id });
-                        }
-                    });
-                }
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("{} conflit(s) à régler", r.snapshot.conflict_count))
+                            .color(AMBER)
+                            .strong(),
+                    );
+                    if ui.button("Voir et choisir").clicked() {
+                        self.tab = Tab::Conflicts;
+                    }
+                });
             });
         }
 
@@ -661,8 +796,277 @@ impl OpenCloudApp {
         });
     }
 
+    fn ui_conflicts(&mut self, ui: &mut egui::Ui, report: Option<&DaemonStatusReport>) {
+        use crate::conflicts::{build_view, human_size};
+        use oc_core::conflict::ConflictChoice;
+        ui.heading("Conflits");
+        ui.add_space(6.0);
+        let Some(r) = report else {
+            ui.label(RichText::new("Service OpenCloud RS injoignable.").color(TEXT_MUTED));
+            return;
+        };
+        // Rebuilt only when the list changes: reading the files every frame would be wasteful.
+        let ids: Vec<i64> = r.conflicts.iter().map(|c| c.id).collect();
+        if ids != self.conflict_ids {
+            self.conflict_views = r
+                .conflicts
+                .iter()
+                .filter_map(|c| {
+                    let root = r.spaces.iter().find(|s| s.space_id == c.space_id)?.local_path.clone();
+                    Some(build_view(c, &root))
+                })
+                .collect();
+            self.conflict_ids = ids;
+        }
+        if self.conflict_views.is_empty() {
+            card_frame().show(ui, |ui| {
+                ui.label(RichText::new("Aucun conflit. Tout est synchronisé.").color(GREEN));
+            });
+            return;
+        }
+        ui.label(
+            RichText::new(
+                "Un même fichier a changé ici et sur le serveur. Choisissez la version à garder : \
+                 celle qui n'est pas gardée va dans la Corbeille (version locale) ou reste dans \
+                 l'historique des versions du serveur.",
+            )
+            .color(TEXT_MUTED),
+        );
+        ui.add_space(6.0);
+        let mut action: Option<(i64, ConflictChoice)> = None;
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            for v in &self.conflict_views {
+                card_frame().show(ui, |ui| {
+                    ui.label(RichText::new(&v.record.rel_path).strong().color(Color32::WHITE));
+                    let when = chrono::DateTime::from_timestamp(v.record.created_at, 0)
+                        .map(|d| d.with_timezone(&chrono::Local).format("%d/%m/%Y %H:%M").to_string())
+                        .unwrap_or_default();
+                    ui.label(RichText::new(format!("{} — {when}", v.record.reason)).color(TEXT_MUTED).size(12.0));
+                    ui.add_space(4.0);
+                    ui.columns(2, |cols| {
+                        for (col, title, ver) in [(0, "Votre version (ce PC)", &v.local), (1, "Version du serveur", &v.server)] {
+                            let ui = &mut cols[col];
+                            ui.label(RichText::new(title).strong());
+                            let size = ver.size.map(human_size).unwrap_or_else(|| "absente".into());
+                            let date = ver.modified.map(|d| d.format("%d/%m/%Y %H:%M:%S").to_string()).unwrap_or_default();
+                            ui.label(format!("{size} — modifiée le {date}"));
+                            if ver.online_only {
+                                ui.label(RichText::new("En ligne seulement (non téléchargée)").color(TEXT_MUTED).size(12.0));
+                            }
+                            ui.horizontal(|ui| {
+                                if ui.small_button("Ouvrir").clicked() {
+                                    let _ = oc_core::win_integration::open_path(&ver.path);
+                                }
+                                if ui.small_button("Afficher").clicked() {
+                                    let _ = oc_core::win_integration::reveal_in_explorer(&ver.path);
+                                }
+                            });
+                        }
+                    });
+                    if v.identical {
+                        ui.label(RichText::new("Contenus identiques : garder celle du serveur suffit.").color(GREEN));
+                    } else if let Some((only_local, only_server)) = &v.diff {
+                        ui.collapsing("Différences (texte)", |ui| {
+                            for l in only_local {
+                                ui.label(RichText::new(format!("+ {l}")).color(GREEN).monospace());
+                            }
+                            for l in only_server {
+                                ui.label(RichText::new(format!("− {l}")).color(RED).monospace());
+                            }
+                        });
+                    }
+                    ui.add_space(4.0);
+                    ui.add_enabled_ui(!self.conflict_busy, |ui| {
+                        ui.horizontal(|ui| {
+                            if ui.button("Garder la mienne").clicked() {
+                                action = Some((v.record.id, ConflictChoice::KeepLocal));
+                            }
+                            if ui.button("Garder celle du serveur").clicked() {
+                                action = Some((v.record.id, ConflictChoice::KeepServer));
+                            }
+                            if ui.button("Garder les deux").clicked() {
+                                action = Some((v.record.id, ConflictChoice::KeepBoth));
+                            }
+                        });
+                    });
+                });
+                ui.add_space(6.0);
+            }
+        });
+        if let Some((id, choice)) = action {
+            self.conflict_busy = true;
+            let port = self.config.ipc_port;
+            let tx = self.tx.clone();
+            self.rt.spawn(async move {
+                let res = match send_ipc_req(port, &IpcRequest::ResolveConflict { id, choice: Some(choice) }).await {
+                    Ok(IpcResponse::Ok) => Ok(match choice {
+                        ConflictChoice::KeepLocal => "Votre version est gardée et sera envoyée.",
+                        ConflictChoice::KeepServer => "Version du serveur gardée ; la vôtre est dans la Corbeille.",
+                        ConflictChoice::KeepBoth => "Les deux versions sont gardées.",
+                    }
+                    .to_string()),
+                    Ok(IpcResponse::Error { message }) => Err(message),
+                    Ok(_) => Err("réponse inattendue du service".into()),
+                    Err(e) => Err(format!("service injoignable : {e}")),
+                };
+                let _ = tx.send(UiAsyncEvent::ConflictResult(res));
+            });
+        }
+    }
+
+    /// Sends a request to the daemon and turns its answer into a UI event.
+    fn ask_daemon(&self, req: IpcRequest, to_event: impl FnOnce(Result<IpcResponse, String>) -> UiAsyncEvent + Send + 'static) {
+        let port = self.config.ipc_port;
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let res = match send_ipc_req(port, &req).await {
+                Ok(IpcResponse::Error { message }) => Err(message),
+                Ok(r) => Ok(r),
+                Err(e) => Err(format!("service OpenCloud RS injoignable : {e}")),
+            };
+            let _ = tx.send(to_event(res));
+        });
+    }
+
+    fn load_versions(&mut self) {
+        self.recovery_busy = true;
+        self.versions.clear();
+        self.ask_daemon(IpcRequest::ListVersions { local_path: self.versions_path.trim().to_string() }, |r| {
+            UiAsyncEvent::Versions(r.and_then(|r| match r {
+                IpcResponse::Versions { items } => Ok(items),
+                _ => Err("réponse inattendue".into()),
+            }))
+        });
+    }
+
+    fn load_trash(&mut self) {
+        self.recovery_busy = true;
+        self.trash.clear();
+        self.ask_daemon(IpcRequest::ListTrash { local_path: self.trash_folder.trim().to_string() }, |r| {
+            UiAsyncEvent::Trash(r.and_then(|r| match r {
+                IpcResponse::Trash { items } => Ok(items),
+                _ => Err("réponse inattendue".into()),
+            }))
+        });
+    }
+
+    fn ui_recovery(&mut self, ui: &mut egui::Ui) {
+        use crate::conflicts::human_size;
+        let date = |t: i64| {
+            chrono::DateTime::from_timestamp(t, 0)
+                .map(|d| d.with_timezone(&chrono::Local).format("%d/%m/%Y %H:%M").to_string())
+                .unwrap_or_default()
+        };
+        ui.heading("Récupération");
+        ui.add_space(6.0);
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            card_frame().show(ui, |ui| {
+                ui.label(RichText::new("Versions précédentes d'un fichier").strong());
+                ui.label(RichText::new("Le serveur garde les anciennes versions : ouvrez-en une, ou remettez-la en place.").color(TEXT_MUTED));
+                ui.horizontal(|ui| {
+                    ui.text_edit_singleline(&mut self.versions_path);
+                    if ui.button("Choisir…").clicked() {
+                        if let Some(f) = rfd::FileDialog::new().set_directory(self.default_folder()).pick_file() {
+                            self.versions_path = f.display().to_string();
+                            self.load_versions();
+                        }
+                    }
+                    if ui.add_enabled(!self.recovery_busy && !self.versions_path.trim().is_empty(), egui::Button::new("Afficher")).clicked() {
+                        self.load_versions();
+                    }
+                });
+                let mut act: Option<(bool, String)> = None;
+                for v in &self.versions {
+                    ui.horizontal(|ui| {
+                        ui.label(format!("{} — {}", date(v.modified_unix), human_size(v.size)));
+                        if ui.small_button("Ouvrir").clicked() {
+                            act = Some((false, v.key.clone()));
+                        }
+                        if ui.small_button("Restaurer").clicked() {
+                            act = Some((true, v.key.clone()));
+                        }
+                    });
+                }
+                if let Some((restore, key)) = act {
+                    self.recovery_busy = true;
+                    let local_path = self.versions_path.trim().to_string();
+                    if restore {
+                        self.ask_daemon(IpcRequest::RestoreVersion { local_path, key }, |r| {
+                            UiAsyncEvent::RecoveryDone(r.map(|_| "Version restaurée : elle est maintenant la version actuelle.".to_string()))
+                        });
+                    } else {
+                        self.ask_daemon(IpcRequest::OpenVersion { local_path, key }, |r| {
+                            UiAsyncEvent::RecoveryDone(r.and_then(|r| match r {
+                                IpcResponse::Path { path } => {
+                                    let _ = oc_core::win_integration::open_path(std::path::Path::new(&path));
+                                    Ok(format!("Version ouverte (copie temporaire : {path})"))
+                                }
+                                _ => Err("réponse inattendue".into()),
+                            }))
+                        });
+                    }
+                }
+            });
+            ui.add_space(8.0);
+            card_frame().show(ui, |ui| {
+                ui.label(RichText::new("Corbeille du serveur").strong());
+                ui.label(RichText::new("Les éléments supprimés restent dans la corbeille du serveur : remettez-les à leur place.").color(TEXT_MUTED));
+                ui.horizontal(|ui| {
+                    ui.label("Dossier synchronisé :");
+                    egui::ComboBox::from_id_salt("trash_space")
+                        .selected_text(if self.trash_folder.is_empty() { "choisir".to_string() } else { self.trash_folder.clone() })
+                        .show_ui(ui, |ui| {
+                            for sp in self.config.spaces.clone() {
+                                let p = sp.local_path.display().to_string();
+                                if ui.selectable_label(self.trash_folder == p, format!("{} ({p})", sp.name)).clicked() {
+                                    self.trash_folder = p;
+                                    self.load_trash();
+                                }
+                            }
+                        });
+                    if ui.add_enabled(!self.recovery_busy && !self.trash_folder.is_empty(), egui::Button::new("Actualiser")).clicked() {
+                        self.load_trash();
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Filtrer :");
+                    ui.text_edit_singleline(&mut self.trash_filter);
+                });
+                let filter = self.trash_filter.to_lowercase();
+                let mut restore: Option<(String, String)> = None;
+                for t in self.trash.iter().filter(|t| filter.is_empty() || t.original_location.to_lowercase().contains(&filter)).take(200) {
+                    ui.horizontal(|ui| {
+                        let kind = if t.is_dir { "dossier" } else { "fichier" };
+                        ui.label(format!("{} ({kind}, {}) — supprimé le {}", t.original_location, human_size(t.size), date(t.deleted_unix)));
+                        if ui.add_enabled(!self.recovery_busy, egui::Button::new("Restaurer").small()).clicked() {
+                            restore = Some((t.key.clone(), t.original_location.clone()));
+                        }
+                    });
+                }
+                if let Some((key, original_location)) = restore {
+                    self.recovery_busy = true;
+                    self.trash.retain(|t| t.key != key);
+                    self.ask_daemon(
+                        IpcRequest::RestoreTrash { local_path: self.trash_folder.clone(), key, original_location },
+                        |r| {
+                            UiAsyncEvent::RecoveryDone(r.and_then(|r| match r {
+                                IpcResponse::Path { path } => Ok(format!("Restauré : {path}")),
+                                _ => Err("réponse inattendue".into()),
+                            }))
+                        },
+                    );
+                }
+            });
+        });
+    }
+
+    /// First synced folder (where file pickers start).
+    fn default_folder(&self) -> PathBuf {
+        self.config.spaces.first().map(|s| s.local_path.clone()).unwrap_or_default()
+    }
+
     fn ui_share(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Partage rapide");
+        ui.heading("Partage");
         ui.add_space(6.0);
 
         card_frame().show(ui, |ui| {
@@ -680,15 +1084,42 @@ impl OpenCloudApp {
 
             ui.add_space(6.0);
             let can_share = !self.share_file_input.trim().is_empty() && !self.share_busy;
-            if ui.add_enabled(can_share, egui::Button::new("Créer et copier le lien")).clicked() {
+            ui.add_space(6.0);
+            use oc_protocol::graph::LinkAccess;
+            ui.horizontal(|ui| {
+                ui.label("Accès :");
+                ui.radio_value(&mut self.share_access, LinkAccess::Read, "Lecture");
+                ui.radio_value(&mut self.share_access, LinkAccess::Edit, "Modification");
+                ui.radio_value(&mut self.share_access, LinkAccess::Upload, "Dépôt (dossier)");
+            });
+            ui.horizontal(|ui| {
+                ui.label("Mot de passe :");
+                ui.add(egui::TextEdit::singleline(&mut self.share_password).password(true).hint_text("facultatif"));
+            });
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut self.share_expire, "Expire le");
+                ui.add_enabled(self.share_expire, egui::TextEdit::singleline(&mut self.share_expire_date).desired_width(100.0));
+                ui.label(RichText::new("(AAAA-MM-JJ)").color(TEXT_MUTED).size(12.0));
+            });
+            let date_ok = !self.share_expire || chrono::NaiveDate::parse_from_str(&self.share_expire_date, "%Y-%m-%d").is_ok();
+            if !date_ok {
+                ui.label(RichText::new("Date invalide : format AAAA-MM-JJ.").color(RED));
+            }
+            ui.add_space(6.0);
+            if ui.add_enabled(can_share && date_ok, egui::Button::new("Créer et copier le lien")).clicked() {
                 self.share_busy = true;
+                let options = oc_protocol::graph::LinkOptions {
+                    access: self.share_access,
+                    password: Some(self.share_password.clone()).filter(|p| !p.is_empty()),
+                    expire_date: self.share_expire.then(|| self.share_expire_date.clone()),
+                };
                 let file_str = self.share_file_input.trim().to_string();
                 let port = self.config.ipc_port;
                 let tx = self.tx.clone();
                 self.rt.spawn(async move {
                     // The daemon creates the link with its own session: two processes
                     // refreshing the same OIDC token could log each other out.
-                    let res = match send_ipc_req(port, &IpcRequest::CreateShare { local_path: file_str }).await {
+                    let res = match send_ipc_req(port, &IpcRequest::CreateShare { local_path: file_str, options: Some(options) }).await {
                         Ok(IpcResponse::ShareLink { url }) => Ok(url),
                         Ok(IpcResponse::Error { message }) => Err(message),
                         Ok(_) => Err("réponse inattendue du service".to_string()),
@@ -800,6 +1231,56 @@ impl OpenCloudApp {
         ui.add_space(6.0);
 
         card_frame().show(ui, |ui| {
+            ui.label(RichText::new("Mises à jour").strong());
+            ui.label(format!("Version installée : {}", env!("CARGO_PKG_VERSION")));
+            let report = self.status.lock().unwrap().clone();
+            if let Some(u) = report.map(|r| r.update) {
+                if u.installing {
+                    ui.label(RichText::new(format!("Installation de la version {}…", u.available.unwrap_or_default())).color(CYAN));
+                } else if let Some(v) = &u.available {
+                    ui.label(RichText::new(format!("Version {v} disponible")).color(AMBER));
+                } else if u.last_check_unix > 0 {
+                    let when = chrono::DateTime::from_timestamp(u.last_check_unix, 0)
+                        .map(|d| d.with_timezone(&chrono::Local).format("%d/%m/%Y %H:%M").to_string())
+                        .unwrap_or_default();
+                    ui.label(RichText::new(format!("À jour (vérifié le {when})")).color(GREEN));
+                }
+                if let Some(e) = &u.last_error {
+                    ui.label(RichText::new(format!("Dernière vérification en échec : {e}")).color(RED));
+                }
+            }
+            let mut enabled = self.config.update.enabled;
+            if ui.checkbox(&mut enabled, "Installer automatiquement les nouvelles versions").changed() {
+                if let Err(e) = self.update_config(|c| c.update.enabled = enabled) {
+                    self.banner_msg = Some((e.to_string(), true));
+                }
+            }
+            ui.horizontal(|ui| {
+                ui.label("Jeton GitHub (dépôt privé, lecture seule) :");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.update_token_input)
+                        .password(true)
+                        .hint_text(if self.update_token_saved { "enregistré" } else { "aucun" }),
+                );
+                if ui.button("Enregistrer").clicked() {
+                    match oc_protocol::update::save_token(&self.update_token_input) {
+                        Ok(()) => {
+                            self.update_token_saved = !self.update_token_input.trim().is_empty();
+                            self.update_token_input.clear();
+                            self.banner_msg = Some(("Jeton enregistré dans le Gestionnaire d'identification Windows.".into(), false));
+                            self.send_daemon_fire_and_forget(IpcRequest::CheckUpdate);
+                        }
+                        Err(e) => self.banner_msg = Some((e.to_string(), true)),
+                    }
+                }
+            });
+            if ui.button("Vérifier maintenant").clicked() {
+                self.send_daemon_fire_and_forget(IpcRequest::CheckUpdate);
+            }
+        });
+        ui.add_space(8.0);
+
+        card_frame().show(ui, |ui| {
             ui.label(RichText::new("Intégration Windows").strong());
             if ui.checkbox(&mut self.autostart_enabled, "Lancer OpenCloud RS automatiquement au démarrage de Windows").changed() {
                 if let Ok(cur) = std::env::current_exe() {
@@ -809,10 +1290,11 @@ impl OpenCloudApp {
                     }
                 }
             }
-            if ui.checkbox(&mut self.context_menu_enabled, "Menu clic-droit Explorateur : Copier le lien OpenCloud RS").changed() {
+            if ui.checkbox(&mut self.context_menu_enabled, "Menu clic droit de l'Explorateur (dossiers synchronisés) : partager, versions, corbeille").changed() {
                 if let Ok(cur) = std::env::current_exe() {
                     let cli_exe = cur.with_file_name("opencloud-rs.exe");
-                    if let Err(e) = set_context_menu(self.context_menu_enabled, &cli_exe) {
+                    let roots: Vec<PathBuf> = self.config.spaces.iter().map(|s| s.local_path.clone()).collect();
+                    if let Err(e) = set_context_menu(self.context_menu_enabled, &cli_exe, &roots) {
                         self.banner_msg = Some((e.to_string(), true));
                     }
                 }

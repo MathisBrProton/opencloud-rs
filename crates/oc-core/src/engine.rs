@@ -225,6 +225,8 @@ impl SyncEngine {
         }
 
         let elapsed = t0.elapsed().as_millis() as u64;
+        let roots: Vec<_> = self.config.spaces.iter().map(|s| (s.space_id.clone(), s.local_path.clone())).collect();
+        let _ = crate::conflict::forget_vanished_conflicts(&self.db, &roots);
         let conflicts = self.db.unresolved_conflict_count().unwrap_or(0);
         let failed_items = self.db.failure_count().unwrap_or(0);
         let ops: u64 = all_stats.iter().map(|s| s.actions_executed as u64).sum();
@@ -1056,6 +1058,11 @@ impl SyncEngine {
         let poll_dur = Duration::from_secs(self.config.performance.fallback_poll_secs.max(15));
         let mut fallback_tick = tokio::time::interval(poll_dur);
         fallback_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // While the server pushes its changes (SSE) and the watchers report local ones, the
+        // full pass is only a safety net: one every `PUSHED_FULL_PASS` is enough.
+        const PUSHED_FULL_PASS: Duration = Duration::from_secs(300);
+        let mut sse_up = false;
+        let mut last_full = tokio::time::Instant::now();
 
         loop {
             // Wake up for the earliest scheduled retry of a failed item (at least 1 s apart).
@@ -1090,6 +1097,7 @@ impl SyncEngine {
                 }
                 Ok(()) = sse_status_rx.changed() => {
                     let connected = *sse_status_rx.borrow();
+                    sse_up = connected;
                     self.update_snapshot(|s| s.sse_connected = connected);
                 }
                 Some(hint) = sse_hint_rx.recv() => {
@@ -1126,7 +1134,10 @@ impl SyncEngine {
                     let _ = self.sync_all_once(false).await;
                 }
                 _ = fallback_tick.tick() => {
-                    let _ = self.sync_all_once(false).await;
+                    if !(sse_up && last_full.elapsed() < PUSHED_FULL_PASS) {
+                        last_full = tokio::time::Instant::now();
+                        let _ = self.sync_all_once(false).await;
+                    }
                 }
             }
         }

@@ -85,6 +85,16 @@ enum Commands {
         #[command(subcommand)]
         action: InstallAction,
     },
+    /// Show a Windows notification (used by the app; opens `open` when clicked)
+    #[command(hide = true)]
+    Notify {
+        #[arg(long)]
+        title: String,
+        #[arg(long)]
+        body: String,
+        #[arg(long, default_value = "opencloud-rs:activity")]
+        open: String,
+    },
     /// Manage Windows Cloud Filter API (VFS) sync root registration
     Vfs {
         #[command(subcommand)]
@@ -157,6 +167,10 @@ async fn main() -> Result<()> {
             send_ipc(cfg.ipc_port, &IpcRequest::Quit).await.map(|_| ())
         }
         Commands::Share { file, copy } => cmd_share(file, copy).await,
+        Commands::Notify { title, body, open } => {
+            oc_core::win_integration::show_toast(&title, &body, &open)?;
+            Ok(())
+        }
         Commands::Autostart { action } => cmd_autostart(action),
         Commands::ContextMenu { action } => cmd_context_menu(action),
         Commands::Thumbnails { action } => cmd_thumbnails(action),
@@ -347,6 +361,7 @@ async fn cmd_daemon() -> Result<()> {
         run_thumbnail_pipe_server(thumb_rt).await;
     });
 
+    oc_daemon::updater::spawn_updater(runtime.clone());
     let tray_handle = tray::spawn_tray_thread(runtime.clone());
 
     let sig_cancel = runtime.app_cancel.clone();
@@ -411,7 +426,7 @@ async fn cmd_share(file: PathBuf, copy: bool) -> Result<()> {
 
     // A running daemon creates the link with its own session: two processes refreshing the
     // same OIDC token could log each other out. Locally only when it is not running.
-    let req = IpcRequest::CreateShare { local_path: file.to_string_lossy().into_owned() };
+    let req = IpcRequest::CreateShare { local_path: file.to_string_lossy().into_owned(), options: None };
     match send_ipc(cfg.ipc_port, &req).await {
         Ok(IpcResponse::ShareLink { url }) => {
             if copy {
@@ -472,7 +487,12 @@ fn cmd_autostart(action: ToggleAction) -> Result<()> {
 fn cmd_context_menu(action: InstallAction) -> Result<()> {
     let cli_exe = std::env::current_exe()?;
     let enabled = matches!(action, InstallAction::Install);
-    set_context_menu(enabled, &cli_exe)?;
+    let cfg = AppConfig::load_or_default(&AppConfig::default_config_path())?;
+    let roots: Vec<PathBuf> = cfg.spaces.iter().map(|s| s.local_path.clone()).collect();
+    if enabled && roots.is_empty() {
+        anyhow::bail!("no synced folder yet: the menu is limited to synced folders");
+    }
+    set_context_menu(enabled, &cli_exe, &roots)?;
     println!(
         "Explorer context menu {}",
         if enabled { "installed" } else { "removed" }

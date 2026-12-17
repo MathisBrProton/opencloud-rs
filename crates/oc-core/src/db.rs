@@ -462,13 +462,27 @@ impl SyncDb {
         Ok(out)
     }
 
+    /// The 50 most recent unresolved conflicts (status display).
     pub fn list_unresolved_conflicts(&self) -> Result<Vec<ConflictRecord>> {
+        self.query_conflicts("WHERE resolved = 0 ORDER BY id DESC LIMIT 50", [])
+    }
+
+    /// Every unresolved conflict (housekeeping).
+    pub fn all_unresolved_conflicts(&self) -> Result<Vec<ConflictRecord>> {
+        self.query_conflicts("WHERE resolved = 0", [])
+    }
+
+    pub fn get_conflict(&self, id: i64) -> Result<Option<ConflictRecord>> {
+        Ok(self.query_conflicts("WHERE id = ?1", [id])?.into_iter().next())
+    }
+
+    fn query_conflicts<P: rusqlite::Params>(&self, filter: &str, params: P) -> Result<Vec<ConflictRecord>> {
         let guard = self.conn.lock().expect("db mutex poisoned");
-        let mut stmt = guard.prepare(
+        let mut stmt = guard.prepare(&format!(
             "SELECT id, space_id, rel_path, conflict_path, reason, created_at, resolved
-             FROM conflicts WHERE resolved = 0 ORDER BY id DESC LIMIT 50",
-        )?;
-        let rows = stmt.query_map([], |row| {
+             FROM conflicts {filter}"
+        ))?;
+        let rows = stmt.query_map(params, |row| {
             let resolved_int: i64 = row.get(6)?;
             Ok(ConflictRecord {
                 id: row.get(0)?,

@@ -13,6 +13,7 @@ name = "opencloud-rs-app"
 path = "src/bin/opencloud_rs_app.rs"
 
 [dependencies]
+chrono.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 hex.workspace = true

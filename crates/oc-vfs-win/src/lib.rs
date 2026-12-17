@@ -1350,9 +1350,10 @@ impl SyncBackend for VfsSyncBackend {
                 let mut tmp_guard = TmpGuard(Some(tmp.clone()));
                 let pin = win_impl::pin_state(&target);
                 let fetched = async {
-                    let mut f = tokio::fs::File::create(&tmp).await?;
+                    let mut f = oc_protocol::webdav::Sha1Writer::new(tokio::fs::File::create(&tmp).await?);
                     oc_protocol::webdav::download_to_writer(http, token, space_dav_url, &item.rel_path, &mut f, None)
                         .await?;
+                    let (sha1, f) = f.finish();
                     // Server modification time, as recorded in the baseline: otherwise the
                     // next pass would take the file for a local edit and send it back.
                     let f = f.into_std().await;
@@ -1360,7 +1361,6 @@ impl SyncBackend for VfsSyncBackend {
                     tokio::task::spawn_blocking(move || f.set_modified(mtime))
                         .await
                         .map_err(|e| CoreError::Vfs(e.to_string()))??;
-                    let sha1 = oc_protocol::webdav::sha1_file(&tmp).await?;
                     // The download may outlast the echo window: suppress again just before.
                     self.echo.suppress(&target);
                     self.echo.suppress(&tmp);

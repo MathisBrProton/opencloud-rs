@@ -2972,7 +2972,7 @@ dependencies = [
 
 [[package]]
 name = "oc-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -2992,6 +2992,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha1",
+ "sha2",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -3006,9 +3007,10 @@ dependencies = [
 
 [[package]]
 name = "oc-daemon"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "clap",
  "embed-resource",
  "hex",
@@ -3029,7 +3031,7 @@ dependencies = [
 
 [[package]]
 name = "oc-protocol"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -3055,7 +3057,7 @@ dependencies = [
 
 [[package]]
 name = "oc-thumb-win"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "windows",
  "windows-core 0.58.0",
@@ -3063,22 +3065,24 @@ dependencies = [
 
 [[package]]
 name = "oc-ui"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "dirs",
  "eframe",
  "embed-resource",
  "oc-core",
  "oc-protocol",
  "rfd",
+ "tempfile",
  "tokio",
  "windows",
 ]
 
 [[package]]
 name = "oc-vfs-win"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",

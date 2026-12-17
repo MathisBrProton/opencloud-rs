@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod conflicts;
 mod theme;
 
 use eframe::egui;
@@ -52,7 +53,14 @@ fn main() -> eframe::Result<()> {
     #[cfg(windows)]
     let _guard = match acquire_single_instance_or_focus() {
         Some(g) => g,
-        None => return Ok(()),
+        None => {
+            // Already open: it takes the request (screen to show) from this file.
+            let args: Vec<String> = std::env::args().skip(1).collect();
+            if !args.is_empty() {
+                let _ = std::fs::write(app::ui_request_path(), args.join("\n"));
+            }
+            return Ok(());
+        }
     };
 
     let icon = build_window_icon();

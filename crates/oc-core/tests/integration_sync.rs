@@ -568,6 +568,7 @@ fn make_engine(base_url: &str, local_dir: &std::path::Path, tus_threshold: u64) 
             tus_threshold_bytes: tus_threshold,
         },
         ipc_port: 0,
+        update: Default::default(),
     };
     let db = SyncDb::open_in_memory().unwrap();
     SyncEngine::new(http, cfg, db, tokens)
@@ -807,6 +808,62 @@ async fn test_upload_already_on_server_is_not_a_conflict() {
     assert_eq!(names.len(), 1, "no conflict copy for identical content: {names:?}");
     assert_eq!(engine.subscribe_status().borrow().conflict_count, 0);
     assert_eq!(std::fs::read(&local).unwrap(), b"v2 deja envoyee");
+    assert_eq!(engine.sync_all_once(false).await.unwrap()[0].actions_executed, 0);
+}
+
+async fn make_conflict(mock: &MockState, engine: &SyncEngine, root: &std::path::Path, name: &str) -> oc_core::db::ConflictRecord {
+    mock.inner.lock().unwrap().put_file(name, b"v1".to_vec());
+    engine.sync_all_once(false).await.unwrap();
+    std::fs::write(root.join(name), b"version locale").unwrap();
+    mock.inner.lock().unwrap().put_file(name, b"version serveur".to_vec());
+    engine.sync_all_once(false).await.unwrap();
+    let c = engine.db.list_unresolved_conflicts().unwrap();
+    let rec = c.into_iter().find(|c| c.rel_path == name).expect("conflict recorded");
+    assert_eq!(std::fs::read(root.join(&rec.conflict_path)).unwrap(), b"version locale");
+    assert_eq!(std::fs::read(root.join(name)).unwrap(), b"version serveur");
+    rec
+}
+
+#[tokio::test]
+async fn test_conflict_resolution_choices() {
+    use oc_core::conflict::{resolve_conflict, ConflictChoice};
+    let (mock, url) = MockState::start().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let engine = make_engine(&url, root, 10_000_000);
+    let discard = |p: &std::path::Path| std::fs::remove_file(p);
+
+    // Keep mine: the local version replaces the server one, on both sides.
+    let rec = make_conflict(&mock, &engine, root, "mine.txt").await;
+    resolve_conflict(&engine.db, root, &rec, ConflictChoice::KeepLocal, discard).unwrap();
+    engine.sync_all_once(false).await.unwrap();
+    assert_eq!(mock.inner.lock().unwrap().files["mine.txt"].data, b"version locale");
+    assert_eq!(std::fs::read(root.join("mine.txt")).unwrap(), b"version locale");
+    assert!(!root.join(&rec.conflict_path).exists());
+
+    // Keep the server's: the local copy is discarded, nothing sent.
+    let rec = make_conflict(&mock, &engine, root, "theirs.txt").await;
+    resolve_conflict(&engine.db, root, &rec, ConflictChoice::KeepServer, discard).unwrap();
+    engine.sync_all_once(false).await.unwrap();
+    assert_eq!(mock.inner.lock().unwrap().files["theirs.txt"].data, b"version serveur");
+    assert!(!root.join(&rec.conflict_path).exists());
+
+    // Keep both: the local copy becomes an ordinary file, sent to the server.
+    let rec = make_conflict(&mock, &engine, root, "both.txt").await;
+    resolve_conflict(&engine.db, root, &rec, ConflictChoice::KeepBoth, discard).unwrap();
+    engine.sync_all_once(false).await.unwrap();
+    let files = mock.inner.lock().unwrap().files.clone();
+    assert_eq!(files["both.txt"].data, b"version serveur");
+    let kept: Vec<_> = files.iter().filter(|(k, _)| k.starts_with("both (version locale ")).collect();
+    assert_eq!(kept.len(), 1, "the local version is sent under a new name");
+    assert_eq!(kept[0].1.data, b"version locale");
+
+    // Everything settled, and a conflict copy deleted by hand is forgotten too.
+    assert_eq!(engine.db.unresolved_conflict_count().unwrap(), 0);
+    let rec = make_conflict(&mock, &engine, root, "by-hand.txt").await;
+    std::fs::remove_file(root.join(&rec.conflict_path)).unwrap();
+    engine.sync_all_once(false).await.unwrap();
+    assert_eq!(engine.subscribe_status().borrow().conflict_count, 0);
     assert_eq!(engine.sync_all_once(false).await.unwrap()[0].actions_executed, 0);
 }
 

@@ -66,6 +66,31 @@ impl Default for PerformanceConfig {
     }
 }
 
+/// Automatic updates from the GitHub releases of the project.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UpdateConfig {
+    /// Install new versions by themselves (checked at start, then every 12 hours).
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// GitHub repository publishing the releases (`owner/name`).
+    #[serde(default = "default_update_repo")]
+    pub repo: String,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_update_repo() -> String {
+    "MathisBrProton/opencloud-rs".into()
+}
+
+impl Default for UpdateConfig {
+    fn default() -> Self {
+        Self { enabled: true, repo: default_update_repo() }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     pub account: Option<AccountConfig>,
@@ -75,6 +100,8 @@ pub struct AppConfig {
     pub performance: PerformanceConfig,
     #[serde(default = "default_ipc_port")]
     pub ipc_port: u16,
+    #[serde(default)]
+    pub update: UpdateConfig,
 }
 
 impl Default for AppConfig {
@@ -84,6 +111,7 @@ impl Default for AppConfig {
             spaces: Vec::new(),
             performance: PerformanceConfig::default(),
             ipc_port: default_ipc_port(),
+            update: UpdateConfig::default(),
         }
     }
 }

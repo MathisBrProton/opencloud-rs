@@ -49,6 +49,7 @@ async fn async_main() -> Result<()> {
         run_thumbnail_pipe_server(thumb_rt).await;
     });
 
+    oc_daemon::updater::spawn_updater(runtime.clone());
     let tray_handle = tray::spawn_tray_thread(runtime.clone());
 
     // On first run (not logged in or no space configured), open the onboarding GUI automatically.

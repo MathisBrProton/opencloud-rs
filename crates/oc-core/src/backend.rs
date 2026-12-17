@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
-use oc_protocol::webdav::{download_to_writer, sha1_file, DavItem};
+use oc_protocol::webdav::{download_to_writer, DavItem, Sha1Writer};
 
 use crate::watcher::EchoSuppressor;
 use crate::{CoreError, Result};
@@ -111,7 +111,7 @@ impl SyncBackend for LocalSyncBackend {
         // Removed whatever happens (error, task cancelled mid-download).
         let mut tmp_guard = TmpFile(Some(tmp_path.clone()));
 
-        let mut file = tokio::fs::File::create(&tmp_path).await?;
+        let mut file = Sha1Writer::new(tokio::fs::File::create(&tmp_path).await?);
         let download_res = download_to_writer(
             http,
             token,
@@ -122,6 +122,7 @@ impl SyncBackend for LocalSyncBackend {
         )
         .await;
 
+        let (sha1, file) = file.finish();
         drop(file);
         download_res?;
 
@@ -136,7 +137,6 @@ impl SyncBackend for LocalSyncBackend {
             let _ = f.set_modified(sys_time);
         }
 
-        let sha1 = sha1_file(&tmp_path).await?;
         if let Some(expected) = item.sha1.as_deref().filter(|s| !s.is_empty()) {
             if !expected.eq_ignore_ascii_case(&sha1) {
                 return Err(CoreError::Retry(format!(

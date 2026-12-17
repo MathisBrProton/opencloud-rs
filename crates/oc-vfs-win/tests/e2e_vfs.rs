@@ -305,3 +305,28 @@ async fn vfs_registration_shows_the_app_name_and_logo_and_is_updated_in_place() 
     assert_eq!(external_read(&v.path("a.txt"), None).await, b"toujours lisible");
     assert_eq!(v.sync().await, 0);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs the OpenCloud test server: testenv/run-tests.ps1"]
+async fn vfs_conflict_settled_by_keeping_the_local_version() {
+    use oc_core::conflict::{resolve_conflict, ConflictChoice};
+    let remote = Remote::new_space("vfs-conflict").await;
+    remote.put("doc.txt", b"v1").await;
+    let v = VfsClient::new(&remote);
+    v.settle().await;
+    assert_eq!(external_read(&v.path("doc.txt"), None).await, b"v1");
+
+    // Edited on both sides.
+    std::fs::write(v.path("doc.txt"), b"version locale").unwrap();
+    remote.put("doc.txt", b"version serveur").await;
+    v.sync().await;
+    v.sync().await;
+    let rec = v.c.engine.db.list_unresolved_conflicts().unwrap().pop().expect("conflict recorded");
+    assert_eq!(std::fs::read(v.path(&rec.conflict_path)).unwrap(), b"version locale");
+
+    resolve_conflict(&v.c.engine.db, &v.root, &rec, ConflictChoice::KeepLocal, |p| std::fs::remove_file(p)).unwrap();
+    v.settle().await;
+    assert_eq!(remote.get("doc.txt").await.unwrap(), b"version locale");
+    assert_eq!(external_read(&v.path("doc.txt"), None).await, b"version locale");
+    assert_eq!(v.c.engine.db.unresolved_conflict_count().unwrap(), 0);
+}

@@ -346,6 +346,47 @@ pub async fn download_to_writer<W: AsyncWrite + Unpin>(
     Ok((written, etag))
 }
 
+/// Writer computing the SHA-1 of what goes through it: a downloaded file is hashed while it
+/// is written, never read again for that.
+pub struct Sha1Writer<W> {
+    inner: W,
+    hasher: Sha1,
+}
+
+impl<W> Sha1Writer<W> {
+    pub fn new(inner: W) -> Self {
+        Self { inner, hasher: Sha1::new() }
+    }
+
+    /// Hex SHA-1 of everything written, and the inner writer.
+    pub fn finish(self) -> (String, W) {
+        (hex::encode(self.hasher.finalize()), self.inner)
+    }
+}
+
+impl<W: AsyncWrite + Unpin> AsyncWrite for Sha1Writer<W> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let this = &mut *self;
+        let res = std::pin::Pin::new(&mut this.inner).poll_write(cx, buf);
+        if let std::task::Poll::Ready(Ok(n)) = res {
+            this.hasher.update(&buf[..n]);
+        }
+        res
+    }
+
+    fn poll_flush(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
 /// What the server tells about a stored file after an upload.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Uploaded {
@@ -632,6 +673,17 @@ fn looks_like_image(b: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn sha1_writer_hashes_what_it_writes() {
+        use tokio::io::AsyncWriteExt;
+        let mut w = Sha1Writer::new(Vec::new());
+        w.write_all(b"hello ").await.unwrap();
+        w.write_all(b"world").await.unwrap();
+        let (sha1, inner) = w.finish();
+        assert_eq!(inner, b"hello world");
+        assert_eq!(sha1, "2aae6c35c94fcfb415dbe95f408b9ce91ee846ed");
+    }
 
     #[test]
     fn normalizes_etags() {

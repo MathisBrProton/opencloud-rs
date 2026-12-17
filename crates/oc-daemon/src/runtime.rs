@@ -9,7 +9,8 @@ use oc_core::db::SyncDb;
 use oc_core::engine::{EngineSnapshot, SyncEngine};
 use oc_protocol::auth::TokenManager;
 use oc_protocol::{build_best_data_client, build_http_client};
-use oc_protocol::graph::create_public_link;
+use oc_protocol::graph::{create_public_link_with, LinkOptions};
+use oc_protocol::recovery::{self, TrashItem, VersionInfo};
 use oc_vfs_win::VfsSyncBackend;
 use tokio::sync::{watch, RwLock};
 use tokio::task::JoinHandle;
@@ -35,6 +36,9 @@ pub struct DaemonRuntime {
     pub app_cancel: CancellationToken,
     pub status_tx: watch::Sender<EngineSnapshot>,
     pub status_rx: watch::Receiver<EngineSnapshot>,
+    pub update_status: std::sync::Mutex<oc_core::ipc_types::UpdateStatus>,
+    /// Wakes the updater for a check now.
+    pub update_now: tokio::sync::Notify,
 }
 
 impl DaemonRuntime {
@@ -71,6 +75,8 @@ impl DaemonRuntime {
             app_cancel: CancellationToken::new(),
             status_tx,
             status_rx,
+            update_status: Default::default(),
+            update_now: tokio::sync::Notify::new(),
         }))
     }
 
@@ -135,6 +141,16 @@ impl DaemonRuntime {
             tokens.clone(),
         )
         .with_data_client(data_http.clone(), http3_active);
+
+        // The Explorer menu follows the synced folders (it only shows inside them).
+        if oc_core::win_integration::is_context_menu_installed() {
+            if let Some(cli) = std::env::current_exe().ok().map(|p| p.with_file_name("opencloud-rs.exe")).filter(|p| p.exists()) {
+                let roots: Vec<PathBuf> = cfg.spaces.iter().map(|s| s.local_path.clone()).collect();
+                if let Err(e) = oc_core::win_integration::set_context_menu(true, &cli, &roots) {
+                    tracing::warn!("Explorer menu not updated: {e}");
+                }
+            }
+        }
 
         let vfs_roots: Vec<(PathBuf, String, String, String)> = cfg
             .spaces
@@ -207,12 +223,16 @@ impl DaemonRuntime {
         let db_trim = self.db.clone();
         tokio::spawn(async move {
             let mut was_idle = false;
+            let mut alerts = oc_core::alerts::Notifier::default();
             loop {
                 tokio::select! {
                     _ = cancel_fwd.cancelled() => break,
                     res = eng_rx.changed() => {
                         if res.is_err() { break; }
                         let snap = eng_rx.borrow().clone();
+                        for n in alerts.on_snapshot(&snap, std::time::Instant::now()) {
+                            show_notification(&n);
+                        }
                         let is_idle = snap.state == oc_core::engine::EngineState::Idle;
                         let _ = status_tx.send(snap);
                         if is_idle && !was_idle {
@@ -258,34 +278,147 @@ impl DaemonRuntime {
         }
     }
 
-    pub async fn create_share_for_path(&self, local_path: &str) -> Result<String> {
+    /// Settles a conflict as the user chose, then lets the engine send the result.
+    pub async fn resolve_conflict(&self, id: i64, choice: Option<oc_core::conflict::ConflictChoice>) -> Result<()> {
+        let Some(choice) = choice else {
+            self.db.resolve_conflict(id)?;
+            return Ok(());
+        };
+        let record = self.db.get_conflict(id)?.context("conflit inconnu")?;
         let cfg = self.config.read().await.clone();
-        let account = cfg
-            .account
-            .as_ref()
-            .context("aucun compte configuré")?;
-        let abs_file = std::fs::canonicalize(local_path)?;
+        let root = cfg
+            .spaces
+            .iter()
+            .find(|s| s.space_id == record.space_id)
+            .map(|s| s.local_path.clone())
+            .context("l'espace de ce conflit n'est plus synchronisé")?;
+        oc_core::conflict::resolve_conflict(&self.db, &root, &record, choice, |p| {
+            oc_core::win_integration::move_to_recycle_bin(p)
+        })?;
+        if let Some(eng) = self.engine.read().await.as_ref() {
+            eng.trigger_sync();
+        }
+        Ok(())
+    }
+
+    /// The synced space holding `local_path`, the path relative to it, and an access token.
+    async fn locate(&self, local_path: &str) -> Result<(SpaceSyncConfig, String, String, String)> {
+        let cfg = self.config.read().await.clone();
+        let account = cfg.account.as_ref().context("aucun compte configuré")?;
+        let abs = std::fs::canonicalize(local_path).with_context(|| format!("introuvable : {local_path}"))?;
         let (space, rel_path) = cfg
             .spaces
             .iter()
             .find_map(|sp: &SpaceSyncConfig| {
                 let abs_root = std::fs::canonicalize(&sp.local_path).ok()?;
-                let rel = abs_file.strip_prefix(abs_root).ok()?;
+                let rel = abs.strip_prefix(abs_root).ok()?;
                 Some((sp.clone(), rel.to_string_lossy().replace('\\', "/")))
             })
-            .context("ce fichier ne se trouve pas dans un Space synchronisé")?;
-
+            .context("ce fichier ne se trouve pas dans un dossier synchronisé")?;
         let tok = self.token_manager(&account.server_url).await?.access_token().await?;
-        let url = create_public_link(
-            &self.http,
-            &account.server_url,
-            &tok,
-            &space.space_id,
-            &rel_path,
-        )
-        .await?;
+        Ok((space, rel_path, tok, account.server_url.clone()))
+    }
+
+    async fn file_id(&self, space: &SpaceSyncConfig, rel_path: &str, tok: &str) -> Result<String> {
+        let info = oc_protocol::webdav::propfind(&self.http, tok, &space.dav_url, rel_path, 0).await?;
+        info.into_iter()
+            .next()
+            .map(|i| i.remote_id)
+            .filter(|id| !id.is_empty())
+            .context("identifiant du fichier inconnu sur le serveur")
+    }
+
+    pub async fn create_share_for_path(&self, local_path: &str, options: LinkOptions) -> Result<String> {
+        let (space, rel_path, tok, server_url) = self.locate(local_path).await?;
+        let url = create_public_link_with(&self.http, &server_url, &tok, &space.space_id, &rel_path, &options).await?;
         let _ = oc_core::win_integration::copy_to_clipboard(&url);
         Ok(url)
+    }
+
+    pub async fn list_versions(&self, local_path: &str) -> Result<Vec<VersionInfo>> {
+        let (space, rel, tok, _) = self.locate(local_path).await?;
+        let id = self.file_id(&space, &rel, &tok).await?;
+        Ok(recovery::list_versions(&self.http, &tok, &space.dav_url, &id).await?)
+    }
+
+    /// Downloads an earlier version next to the temporary files, named after the original
+    /// (`rapport (version du 12-03 14h05).docx`), to open it without restoring it.
+    pub async fn open_version(&self, local_path: &str, key: &str) -> Result<PathBuf> {
+        let (space, rel, tok, _) = self.locate(local_path).await?;
+        let id = self.file_id(&space, &rel, &tok).await?;
+        let versions = recovery::list_versions(&self.http, &tok, &space.dav_url, &id).await?;
+        let v = versions.iter().find(|v| v.key == key).context("version introuvable")?;
+        let when = chrono::DateTime::from_timestamp(v.modified_unix, 0)
+            .map(|d| d.with_timezone(&chrono::Local).format("%d-%m-%Y %Hh%M").to_string())
+            .unwrap_or_default();
+        let name = rel.rsplit('/').next().unwrap_or("fichier");
+        let file_name = match name.rsplit_once('.') {
+            Some((stem, ext)) if !stem.is_empty() => format!("{stem} (version du {when}).{ext}"),
+            _ => format!("{name} (version du {when})"),
+        };
+        let dir = std::env::temp_dir().join("opencloud-rs-versions");
+        tokio::fs::create_dir_all(&dir).await?;
+        let path = dir.join(file_name);
+        let mut f = tokio::fs::File::create(&path).await?;
+        recovery::download_version(&self.http, &tok, &space.dav_url, &id, key, &mut f).await?;
+        Ok(path)
+    }
+
+    pub async fn restore_version(&self, local_path: &str, key: &str) -> Result<()> {
+        let (space, rel, tok, _) = self.locate(local_path).await?;
+        let id = self.file_id(&space, &rel, &tok).await?;
+        recovery::restore_version(&self.http, &tok, &space.dav_url, &id, key, &rel).await?;
+        if let Some(eng) = self.engine.read().await.as_ref() {
+            eng.trigger_sync();
+        }
+        Ok(())
+    }
+
+    pub async fn list_trash(&self, local_path: &str) -> Result<Vec<TrashItem>> {
+        let (space, _, tok, _) = self.locate(local_path).await?;
+        Ok(recovery::list_trash(&self.http, &tok, &space.dav_url, &space.space_id).await?)
+    }
+
+    /// Restores a deleted item at its place, or next to it (`nom (restauré).ext`) if the place
+    /// is taken; its folders are recreated if they are gone. Returns the local path.
+    pub async fn restore_trash(&self, local_path: &str, key: &str, original_location: &str) -> Result<PathBuf> {
+        let (space, _, tok, _) = self.locate(local_path).await?;
+        if !oc_protocol::is_safe_rel_path(original_location) {
+            anyhow::bail!("emplacement refusé : {original_location}");
+        }
+        let alt = |n: u32| -> String {
+            let (dir, name) = match original_location.rsplit_once('/') {
+                Some((d, f)) => (format!("{d}/"), f),
+                None => (String::new(), original_location),
+            };
+            let suffix = if n == 1 { "restauré".to_string() } else { format!("restauré {n}") };
+            match name.rsplit_once('.') {
+                Some((stem, ext)) if !stem.is_empty() => format!("{dir}{stem} ({suffix}).{ext}"),
+                _ => format!("{dir}{name} ({suffix})"),
+            }
+        };
+        let mut target = original_location.to_string();
+        for attempt in 0..6u32 {
+            match recovery::restore_trash_item(&self.http, &tok, &space.dav_url, &space.space_id, key, &target).await {
+                Ok(()) => {
+                    if let Some(eng) = self.engine.read().await.as_ref() {
+                        eng.trigger_sync();
+                    }
+                    return Ok(space.local_path.join(target.replace('/', std::path::MAIN_SEPARATOR_STR)));
+                }
+                Err(oc_protocol::ProtocolError::PreconditionFailed { .. }) => target = alt(attempt + 1),
+                // Its folder was deleted too: recreated, then tried again.
+                Err(oc_protocol::ProtocolError::HttpStatus { status: 409, .. }) if attempt == 0 => {
+                    let mut acc = String::new();
+                    for seg in target.split('/').rev().skip(1).collect::<Vec<_>>().into_iter().rev() {
+                        acc = if acc.is_empty() { seg.to_string() } else { format!("{acc}/{seg}") };
+                        let _ = oc_protocol::webdav::mkcol(&self.http, &tok, &space.dav_url, &acc).await;
+                    }
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        anyhow::bail!("aucun nom libre pour restaurer {original_location}")
     }
 }
 
@@ -298,6 +431,29 @@ fn is_official_opencloud_running() -> bool {
         .creation_flags(CREATE_NO_WINDOW)
         .output()
         .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).to_ascii_lowercase().contains("opencloud.exe"))
+}
+
+/// Shows a Windows notification through a short-lived `opencloud-rs notify` process: the
+/// WinRT libraries a notification needs are never loaded into this long-running app.
+pub fn show_notification(n: &oc_core::alerts::Notification) {
+    tracing::info!("notification: {} — {}", n.title, n.body);
+    let Some(cli) = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join(if cfg!(windows) { "opencloud-rs.exe" } else { "opencloud-rs" })))
+        .filter(|p| p.exists())
+    else {
+        return;
+    };
+    let mut cmd = std::process::Command::new(cli);
+    cmd.args(["notify", "--title", &n.title, "--body", &n.body, "--open", n.target.uri()]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    if let Err(e) = cmd.spawn() {
+        tracing::warn!("notification not shown: {e}");
+    }
 }
 
 /// Spawns `opencloud-rs-ui.exe` located alongside the current executable.

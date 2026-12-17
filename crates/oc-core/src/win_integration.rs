@@ -12,6 +12,41 @@ pub fn format_context_menu_command(cli_exe: &Path) -> String {
     format!("\"{}\" share \"%1\" --copy", cli_exe.display())
 }
 
+/// One Explorer right-click entry: registry key (under HKCU\\Software\\Classes), label,
+/// command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MenuEntry {
+    pub key: &'static str,
+    pub label: &'static str,
+    pub command: String,
+}
+
+/// The Explorer entries: on files (copy link, share, versions), on folders (share, deleted
+/// items) and on the background of a folder (deleted items).
+pub fn context_menu_entries(cli_exe: &Path, ui_exe: &Path) -> Vec<MenuEntry> {
+    let ui = |args: &str| format!("\"{}\" {args}", ui_exe.display());
+    vec![
+        MenuEntry { key: r"*\shell\OpenCloudRSShare", label: "Copier le lien OpenCloud RS", command: format_context_menu_command(cli_exe) },
+        MenuEntry { key: r"*\shell\OpenCloudRS.Share", label: "Partager avec OpenCloud RS…", command: ui("--share \"%1\"") },
+        MenuEntry { key: r"*\shell\OpenCloudRS.Versions", label: "Versions précédentes (OpenCloud RS)", command: ui("--versions \"%1\"") },
+        MenuEntry { key: r"Directory\shell\OpenCloudRS.Share", label: "Partager avec OpenCloud RS…", command: ui("--share \"%1\"") },
+        MenuEntry { key: r"Directory\shell\OpenCloudRS.Trash", label: "Restaurer des éléments supprimés (OpenCloud RS)", command: ui("--trash \"%1\"") },
+        MenuEntry { key: r"Directory\Background\shell\OpenCloudRS.Trash", label: "Restaurer des éléments supprimés (OpenCloud RS)", command: ui("--trash \"%V\"") },
+    ]
+}
+
+/// Explorer condition (`AppliesTo`) limiting the entries to the synced folders and their
+/// content. `None` when there is no synced folder: the entries are not installed.
+pub fn applies_to(roots: &[PathBuf]) -> Option<String> {
+    let parts: Vec<String> = roots
+        .iter()
+        .map(|r| r.display().to_string().trim_end_matches('\\').replace('"', ""))
+        .filter(|r| !r.is_empty())
+        .flat_map(|r| [format!("System.ItemPathDisplay:=\"{r}\""), format!("System.ItemPathDisplay:~<\"{r}\\\"")])
+        .collect();
+    (!parts.is_empty()).then(|| parts.join(" OR "))
+}
+
 #[cfg(windows)]
 mod win {
     use super::*;
@@ -30,7 +65,6 @@ mod win {
 
     const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
     const RUN_VALUE: &str = "OpenCloudRS";
-    const CTX_KEY: &str = "Software\\Classes\\*\\shell\\OpenCloudRSShare";
     const CTX_CMD_KEY: &str = "Software\\Classes\\*\\shell\\OpenCloudRSShare\\command";
     const CF_UNICODETEXT_ID: u32 = 13;
 
@@ -112,23 +146,29 @@ mod win {
         }
     }
 
-    pub fn set_context_menu(enabled: bool, cli_exe: &Path) -> Result<()> {
-        if !enabled {
-            let subkey = HSTRING::from(CTX_KEY);
+    /// Installs (for the synced folders `roots`, see [`applies_to`]) or removes the Explorer
+    /// right-click entries. `cli_exe`'s folder also holds `opencloud-rs-ui.exe`.
+    pub fn set_context_menu(enabled: bool, cli_exe: &Path, roots: &[PathBuf]) -> Result<()> {
+        let ui_exe = cli_exe.with_file_name("opencloud-rs-ui.exe");
+        let entries = context_menu_entries(cli_exe, &ui_exe);
+        for e in &entries {
+            let subkey = HSTRING::from(format!(r"Software\Classes\{}", e.key));
             let res = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, &subkey) };
-            if res.0 == 2 {
-                return Ok(());
+            if res.is_err() && res.0 != 2 {
+                return Err(CoreError::Io(std::io::Error::other(res.to_hresult().message())));
             }
-            return res
-                .ok()
-                .map_err(|e| CoreError::Io(std::io::Error::other(e.to_string())));
         }
-
-        set_hkcu_default_sz(CTX_KEY, "Copier le lien OpenCloud RS")?;
+        let Some(condition) = applies_to(roots).filter(|_| enabled) else {
+            return Ok(());
+        };
         let icon_val = format!("\"{}\",0", cli_exe.display());
-        set_hkcu_named_sz(CTX_KEY, "Icon", &icon_val)?;
-        let cmd = format_context_menu_command(cli_exe);
-        set_hkcu_default_sz(CTX_CMD_KEY, &cmd)?;
+        for e in &entries {
+            let key = format!(r"Software\Classes\{}", e.key);
+            set_hkcu_default_sz(&key, e.label)?;
+            set_hkcu_named_sz(&key, "Icon", &icon_val)?;
+            set_hkcu_named_sz(&key, "AppliesTo", &condition)?;
+            set_hkcu_default_sz(&format!(r"{key}\command"), &e.command)?;
+        }
         Ok(())
     }
 
@@ -440,7 +480,7 @@ pub fn is_context_menu_installed() -> bool {
 }
 
 #[cfg(not(windows))]
-pub fn set_context_menu(_enabled: bool, _cli_exe: &Path) -> Result<()> {
+pub fn set_context_menu(_enabled: bool, _cli_exe: &Path, _roots: &[PathBuf]) -> Result<()> {
     Ok(())
 }
 
@@ -479,9 +519,142 @@ pub fn free_disk_space(_dir: &Path) -> Option<u64> {
     None
 }
 
+/// Sends a file to the Recycle Bin (it can be restored from there), without any dialog.
+#[cfg(windows)]
+pub fn move_to_recycle_bin(path: &Path) -> std::io::Result<()> {
+    use windows::Win32::UI::Shell::{SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FO_DELETE, SHFILEOPSTRUCTW};
+    // Double-NUL terminated list of one path.
+    let mut from: Vec<u16> = path.as_os_str().encode_wide_lossy();
+    from.extend([0, 0]);
+    let mut op = SHFILEOPSTRUCTW {
+        wFunc: FO_DELETE,
+        pFrom: windows::core::PCWSTR(from.as_ptr()),
+        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT).0 as u16,
+        ..Default::default()
+    };
+    // SAFETY: `from` outlives the synchronous call.
+    let res = unsafe { SHFileOperationW(&mut op) };
+    if res != 0 || op.fAnyOperationsAborted.as_bool() {
+        return Err(std::io::Error::other(format!("mise à la Corbeille impossible ({res}) : {}", path.display())));
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn move_to_recycle_bin(path: &Path) -> std::io::Result<()> {
+    std::fs::remove_file(path)
+}
+
+#[cfg(windows)]
+trait EncodeWideLossy {
+    fn encode_wide_lossy(&self) -> Vec<u16>;
+}
+
+#[cfg(windows)]
+impl EncodeWideLossy for std::ffi::OsStr {
+    fn encode_wide_lossy(&self) -> Vec<u16> {
+        use std::os::windows::ffi::OsStrExt;
+        self.encode_wide().collect()
+    }
+}
+
+/// Opens a local file with its default application.
+#[cfg(windows)]
+pub fn open_path(path: &Path) -> Result<()> {
+    use windows::core::{HSTRING, PCWSTR};
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    let target = HSTRING::from(path.as_os_str());
+    // SAFETY: plain shell call with valid NUL-terminated strings.
+    let h = unsafe { ShellExecuteW(None, &HSTRING::from("open"), &target, PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) };
+    if h.0 as isize <= 32 {
+        return Err(CoreError::Vfs(format!("impossible d'ouvrir {} ({})", path.display(), h.0 as isize)));
+    }
+    Ok(())
+}
+
+/// Shows a file selected in a new Explorer window.
+#[cfg(windows)]
+pub fn reveal_in_explorer(path: &Path) -> Result<()> {
+    std::process::Command::new("explorer.exe")
+        .arg(format!("/select,{}", path.display()))
+        .spawn()?;
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn open_path(_path: &Path) -> Result<()> {
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn reveal_in_explorer(_path: &Path) -> Result<()> {
+    Ok(())
+}
+
+/// Identity under which notifications are shown (registered by the installer under
+/// HKCU\\Software\\Classes\\AppUserModelId: name and logo shown on each notification).
+pub const APP_USER_MODEL_ID: &str = "OpenCloudRS";
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+/// Toast XML of a notification opening `launch_uri` (`opencloud-rs:...`) when clicked.
+pub fn toast_xml(title: &str, body: &str, launch_uri: &str) -> String {
+    format!(
+        r#"<toast launch="{}" activationType="protocol"><visual><binding template="ToastGeneric"><text>{}</text><text>{}</text></binding></visual></toast>"#,
+        xml_escape(launch_uri),
+        xml_escape(title),
+        xml_escape(body)
+    )
+}
+
+/// Shows a Windows notification. Loads WinRT: called from a short-lived process
+/// (`opencloud-rs notify`), never from the long-running app, which stays light.
+#[cfg(windows)]
+pub fn show_toast(title: &str, body: &str, launch_uri: &str) -> Result<()> {
+    use windows::core::HSTRING;
+    use windows::Data::Xml::Dom::XmlDocument;
+    use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
+    let err = |e: windows::core::Error| CoreError::Vfs(format!("notification : {e}"));
+    let doc = XmlDocument::new().map_err(err)?;
+    doc.LoadXml(&HSTRING::from(toast_xml(title, body, launch_uri))).map_err(err)?;
+    let toast = ToastNotification::CreateToastNotification(&doc).map_err(err)?;
+    ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(APP_USER_MODEL_ID))
+        .map_err(err)?
+        .Show(&toast)
+        .map_err(err)
+}
+
+#[cfg(not(windows))]
+pub fn show_toast(_title: &str, _body: &str, _launch_uri: &str) -> Result<()> {
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn context_menu_is_limited_to_the_synced_folders() {
+        assert_eq!(applies_to(&[]), None);
+        let c = applies_to(&[PathBuf::from(r"C:\Users\u\OpenCloud\Personnel\"), PathBuf::from(r"D:\Projets")]).unwrap();
+        assert_eq!(
+            c,
+            r#"System.ItemPathDisplay:="C:\Users\u\OpenCloud\Personnel" OR System.ItemPathDisplay:~<"C:\Users\u\OpenCloud\Personnel\" OR System.ItemPathDisplay:="D:\Projets" OR System.ItemPathDisplay:~<"D:\Projets\""#
+        );
+        let e = context_menu_entries(Path::new(r"C:\p\opencloud-rs.exe"), Path::new(r"C:\p\opencloud-rs-ui.exe"));
+        assert!(e.iter().any(|e| e.command == r#""C:\p\opencloud-rs-ui.exe" --versions "%1""#));
+        assert!(e.iter().any(|e| e.key.starts_with(r"Directory\Background") && e.command.ends_with(r#"--trash "%V""#)));
+    }
+
+    #[test]
+    fn toast_xml_escapes_text() {
+        let x = toast_xml("2 < 3 & \"ok\"", "a>b", "opencloud-rs:conflicts");
+        assert!(x.contains("<text>2 &lt; 3 &amp; &quot;ok&quot;</text><text>a&gt;b</text>"));
+        assert!(x.contains(r#"launch="opencloud-rs:conflicts" activationType="protocol""#));
+    }
 
     #[test]
     fn formats_registry_commands() {

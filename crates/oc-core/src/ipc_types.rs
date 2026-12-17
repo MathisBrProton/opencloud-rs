@@ -12,10 +12,42 @@ pub enum IpcRequest {
     Status,
     SyncNow,
     SetPaused { paused: bool },
-    ResolveConflict { id: i64 },
-    CreateShare { local_path: String },
+    /// Settles a conflict (`choice` absent: only marks it resolved).
+    ResolveConflict {
+        id: i64,
+        #[serde(default)]
+        choice: Option<crate::conflict::ConflictChoice>,
+    },
+    CreateShare {
+        local_path: String,
+        /// Absent: a read-only link without password or expiry.
+        #[serde(default)]
+        options: Option<oc_protocol::graph::LinkOptions>,
+    },
+    /// Earlier versions of a synced file.
+    ListVersions { local_path: String },
+    /// Downloads an earlier version to a temporary file (to open it), returned as `Path`.
+    OpenVersion { local_path: String, key: String },
+    /// Makes an earlier version the current one.
+    RestoreVersion { local_path: String, key: String },
+    /// Deleted items of the space containing `local_path` (any path inside a synced folder).
+    ListTrash { local_path: String },
+    /// Puts a deleted item back (under another name if its place is taken).
+    RestoreTrash { local_path: String, key: String, original_location: String },
     ReloadConfig,
+    /// Looks for a new version now (and installs it if updates are enabled).
+    CheckUpdate,
     Quit,
+}
+
+/// Where automatic updates stand.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UpdateStatus {
+    /// Newer version found (being installed when `installing`).
+    pub available: Option<String>,
+    pub last_check_unix: i64,
+    pub last_error: Option<String>,
+    pub installing: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -30,6 +62,8 @@ pub struct DaemonStatusReport {
     pub recent_activity: Vec<ActivityEntry>,
     pub conflicts: Vec<ConflictRecord>,
     pub performance: PerformanceConfig,
+    #[serde(default)]
+    pub update: UpdateStatus,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -38,6 +72,10 @@ pub enum IpcResponse {
     Pong,
     Status(Box<DaemonStatusReport>),
     ShareLink { url: String },
+    Versions { items: Vec<oc_protocol::recovery::VersionInfo> },
+    Trash { items: Vec<oc_protocol::recovery::TrashItem> },
+    /// A local path (downloaded version, restored item).
+    Path { path: String },
     Ok,
     Error { message: String },
 }

@@ -1,13 +1,25 @@
-﻿param(
+﻿# Installe OpenCloud RS pour l'utilisateur courant.
+#   depuis le dépôt (après cargo build --release) : .\scripts\install-windows.ps1 -Launch
+#   depuis un paquet de version (mise à jour auto)  : install-windows.ps1 -SourceDir <dossier> -Update -Launch
+# -Update garde les réglages en place (démarrage automatique, menu clic droit).
+param(
     [switch]$AddToPath,
     [switch]$Launch,
-    [switch]$NoAutostart
+    [switch]$NoAutostart,
+    [switch]$NoContextMenu,
+    [string]$SourceDir = "",
+    [switch]$Update
 )
 
 $ErrorActionPreference = "Stop"
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
-$releaseDir = Join-Path $repoRoot "target\release"
+$releaseDir = if ($SourceDir) { $SourceDir } else { Join-Path $repoRoot "target\release" }
+if ($Update) {
+    # Réglages actuels, gardés tels quels.
+    $NoAutostart = -not (Get-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -ErrorAction SilentlyContinue).OpenCloudRS
+    $NoContextMenu = -not (Test-Path "HKCU:\Software\Classes\*\shell\OpenCloudRSShare")
+}
 $installDir = Join-Path $env:LOCALAPPDATA "Programs\OpenCloudRS"
 
 $binaries = @("opencloud-rs-app.exe", "opencloud-rs-ui.exe", "opencloud-rs.exe")
@@ -98,6 +110,29 @@ $entries = @{
 foreach ($k in $entries.Keys) { Set-ItemProperty -Path $uninstallKey -Name $k -Value $entries[$k] }
 foreach ($k in @("NoModify", "NoRepair")) { Set-ItemProperty -Path $uninstallKey -Name $k -Value 1 -Type DWord }
 Set-ItemProperty -Path $uninstallKey -Name "EstimatedSize" -Value $sizeKb -Type DWord
+
+# Notifications : nom et logo affichés, et clic qui ouvre l'écran concerné (opencloud-rs:...).
+$uiExe = Join-Path $installDir "opencloud-rs-ui.exe"
+$png = Join-Path $installDir "opencloud-rs.png"
+$pngSrc = @((Join-Path $releaseDir "opencloud-rs-256.png"), (Join-Path $repoRoot "assets\opencloud-rs-256.png")) |
+    Where-Object { Test-Path $_ } | Select-Object -First 1
+Copy-Item -Force -Path $pngSrc -Destination $png
+$aumid = "HKCU:\Software\Classes\AppUserModelId\OpenCloudRS"
+New-Item -Path $aumid -Force | Out-Null
+Set-ItemProperty -Path $aumid -Name "DisplayName" -Value "OpenCloud RS"
+Set-ItemProperty -Path $aumid -Name "IconUri" -Value $png
+$proto = "HKCU:\Software\Classes\opencloud-rs"
+New-Item -Path "$proto\shell\open\command" -Force | Out-Null
+Set-ItemProperty -Path $proto -Name "(default)" -Value "URL:OpenCloud RS"
+Set-ItemProperty -Path $proto -Name "URL Protocol" -Value ""
+New-Item -Path "$proto\DefaultIcon" -Force | Out-Null
+Set-ItemProperty -Path "$proto\DefaultIcon" -Name "(default)" -Value "`"$uiExe`",0"
+Set-ItemProperty -Path "$proto\shell\open\command" -Name "(default)" -Value "`"$uiExe`" `"%1`""
+
+# Menu clic droit de l'Explorateur, limité aux dossiers synchronisés (sauf -NoContextMenu).
+if (-not $NoContextMenu) {
+    & (Join-Path $installDir "opencloud-rs.exe") context-menu install 2>$null | Out-Null
+}
 
 # Démarrage avec Windows, comme tout client de synchronisation (sauf -NoAutostart).
 if (-not $NoAutostart) {

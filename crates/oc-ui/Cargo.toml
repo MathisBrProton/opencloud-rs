@@ -9,6 +9,7 @@ name = "opencloud-rs-ui"
 path = "src/main.rs"
 
 [dependencies]
+chrono.workspace = true
 anyhow.workspace = true
 dirs.workspace = true
 eframe.workspace = true
@@ -19,6 +20,9 @@ tokio.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [build-dependencies]
 embed-resource = "3"

@@ -6,6 +6,7 @@ pub mod db;
 pub mod engine;
 pub mod ignore;
 pub mod ipc_types;
+pub mod alerts;
 pub mod planner;
 pub mod watcher;
 pub mod win_integration;

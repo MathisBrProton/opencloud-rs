@@ -110,6 +110,38 @@ struct OcsShareData {
     url: String,
 }
 
+/// What a public link allows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkAccess {
+    /// View and download.
+    #[default]
+    Read,
+    /// View, download, change, add and delete.
+    Edit,
+    /// Drop files into a folder without seeing its content.
+    Upload,
+}
+
+impl LinkAccess {
+    fn ocs_permissions(self) -> &'static str {
+        match self {
+            LinkAccess::Read => "1",
+            LinkAccess::Edit => "15",
+            LinkAccess::Upload => "4",
+        }
+    }
+}
+
+/// Options of a public link.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LinkOptions {
+    pub access: LinkAccess,
+    pub password: Option<String>,
+    /// Last day the link works (`YYYY-MM-DD`).
+    pub expire_date: Option<String>,
+}
+
 /// Creates a public read-only share link for a path inside a space via OCS Sharing API.
 pub async fn create_public_link(
     http: &reqwest::Client,
@@ -117,6 +149,18 @@ pub async fn create_public_link(
     bearer_token: &str,
     space_id: &str,
     rel_path: &str,
+) -> Result<String> {
+    create_public_link_with(http, server_url, bearer_token, space_id, rel_path, &LinkOptions::default()).await
+}
+
+/// Creates a public share link with options (access, password, expiry date).
+pub async fn create_public_link_with(
+    http: &reqwest::Client,
+    server_url: &str,
+    bearer_token: &str,
+    space_id: &str,
+    rel_path: &str,
+    options: &LinkOptions,
 ) -> Result<String> {
     let base = normalize_server_url(server_url)?;
     let url = format!("{base}/ocs/v2.php/apps/files_sharing/api/v1/shares?format=json");
@@ -127,12 +171,21 @@ pub async fn create_public_link(
         .post(url)
         .oc_auth(bearer_token)
         .header("OCS-APIRequest", "true")
-        .form(&[
-            ("path", full_path.as_str()),
-            ("space_ref", space_id),
-            ("shareType", "3"),
-            ("permissions", "1"),
-        ])
+        .form(&{
+            let mut f = vec![
+                ("path", full_path.as_str()),
+                ("space_ref", space_id),
+                ("shareType", "3"),
+                ("permissions", options.access.ocs_permissions()),
+            ];
+            if let Some(p) = options.password.as_deref().filter(|p| !p.is_empty()) {
+                f.push(("password", p));
+            }
+            if let Some(d) = options.expire_date.as_deref().filter(|d| !d.is_empty()) {
+                f.push(("expireDate", d));
+            }
+            f
+        })
         .timeout(crate::CONTROL_TIMEOUT)
         .send()
         .await?;

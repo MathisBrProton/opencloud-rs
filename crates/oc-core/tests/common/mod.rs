@@ -314,6 +314,16 @@ impl Client {
         stats.iter().map(|s| s.actions_executed).sum()
     }
 
+    /// Syncs until a pass has nothing left to do.
+    pub async fn settle(&self) {
+        for _ in 0..6 {
+            if self.sync().await == 0 {
+                return;
+            }
+        }
+        panic!("sync does not settle");
+    }
+
     /// Syncs until a pass does nothing, then checks that both sides hold exactly the same tree
     /// and that two more passes stay idle.
     pub async fn assert_converged(&self, remote: &Remote) {
@@ -383,6 +393,7 @@ pub fn make_engine_custom(
             tus_threshold_bytes: tus_threshold,
         },
         ipc_port: 0,
+        update: Default::default(),
     };
     SyncEngine::new(http, cfg, db, tokens)
 }
