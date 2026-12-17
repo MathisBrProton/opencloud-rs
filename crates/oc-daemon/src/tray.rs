@@ -110,22 +110,23 @@ pub fn spawn_tray_thread(runtime: Arc<DaemonRuntime>) {
             };
 
             let mut msg = MSG::default();
+            let mut last_ui_spawn: Option<std::time::Instant> = None;
 
             loop {
                 while let Ok(ev) = tray_rx.try_recv() {
-                    match ev {
-                        TrayIconEvent::Click {
-                            button: MouseButton::Left,
-                            button_state: MouseButtonState::Up,
-                            ..
-                        }
-                        | TrayIconEvent::DoubleClick {
-                            button: MouseButton::Left,
-                            ..
-                        } => {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = ev
+                    {
+                        let now = std::time::Instant::now();
+                        let allow = last_ui_spawn
+                            .is_none_or(|t| now.duration_since(t) >= std::time::Duration::from_millis(500));
+                        if allow {
+                            last_ui_spawn = Some(now);
                             crate::runtime::spawn_ui_window();
                         }
-                        _ => {}
                     }
                 }
 

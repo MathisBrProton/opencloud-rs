@@ -36,11 +36,12 @@ mod win_impl {
         CfConnectSyncRoot, CfConvertToPlaceholder, CfCreatePlaceholders, CfDehydratePlaceholder,
         CfDisconnectSyncRoot, CfExecute, CfGetPlaceholderInfo, CfHydratePlaceholder,
         CfRegisterSyncRoot, CfReportProviderProgress, CfSetInSyncState, CfSetPinState,
-        CfUnregisterSyncRoot, CF_CALLBACK_INFO, CF_CALLBACK_PARAMETERS, CF_CALLBACK_REGISTRATION,
-        CF_CALLBACK_TYPE_CANCEL_FETCH_DATA, CF_CALLBACK_TYPE_FETCH_DATA, CF_CALLBACK_TYPE_NONE,
-        CF_CALLBACK_TYPE_NOTIFY_DEHYDRATE, CF_CONNECT_FLAG_REQUIRE_FULL_FILE_PATH,
-        CF_CONNECT_FLAG_REQUIRE_PROCESS_INFO, CF_CONNECTION_KEY, CF_CONVERT_FLAG_MARK_IN_SYNC,
-        CF_CREATE_FLAG_NONE, CF_DEHYDRATE_FLAG_NONE, CF_HARDLINK_POLICY_NONE, CF_HYDRATE_FLAG_NONE,
+        CfUnregisterSyncRoot, CfUpdatePlaceholder, CF_CALLBACK_INFO, CF_CALLBACK_PARAMETERS,
+        CF_CALLBACK_REGISTRATION, CF_CALLBACK_TYPE_CANCEL_FETCH_DATA, CF_CALLBACK_TYPE_FETCH_DATA,
+        CF_CALLBACK_TYPE_NONE, CF_CALLBACK_TYPE_NOTIFY_DEHYDRATE,
+        CF_CONNECT_FLAG_REQUIRE_FULL_FILE_PATH, CF_CONNECT_FLAG_REQUIRE_PROCESS_INFO,
+        CF_CONNECTION_KEY, CF_CONVERT_FLAG_MARK_IN_SYNC, CF_CREATE_FLAG_NONE,
+        CF_DEHYDRATE_FLAG_NONE, CF_HARDLINK_POLICY_NONE, CF_HYDRATE_FLAG_NONE,
         CF_HYDRATION_POLICY, CF_HYDRATION_POLICY_FULL,
         CF_HYDRATION_POLICY_MODIFIER_AUTO_DEHYDRATION_ALLOWED, CF_INSYNC_POLICY_TRACK_ALL,
         CF_IN_SYNC_STATE_IN_SYNC, CF_OPERATION_INFO, CF_OPERATION_PARAMETERS,
@@ -52,6 +53,7 @@ mod win_impl {
         CF_PLACEHOLDER_INFO_BASIC, CF_POPULATION_POLICY, CF_POPULATION_POLICY_ALWAYS_FULL,
         CF_POPULATION_POLICY_MODIFIER_NONE, CF_REGISTER_FLAG_UPDATE, CF_SET_IN_SYNC_FLAG_NONE,
         CF_SET_PIN_FLAG_NONE, CF_SYNC_POLICIES, CF_SYNC_REGISTRATION,
+        CF_UPDATE_FLAG_DISABLE_ON_DEMAND_POPULATION, CF_UPDATE_FLAG_MARK_IN_SYNC,
     };
     use windows::Win32::Storage::FileSystem::{
         CreateFileW, GetFileAttributesW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
@@ -350,8 +352,23 @@ mod win_impl {
             )
         };
         if conv_res.is_err() {
-            // Already a placeholder -> ensure it is marked IN_SYNC.
+            // Already a placeholder (e.g. migrated from official opencloud.exe) -> update identity & mark IN_SYNC.
+            let update_flags = if is_dir {
+                CF_UPDATE_FLAG_MARK_IN_SYNC | CF_UPDATE_FLAG_DISABLE_ON_DEMAND_POPULATION
+            } else {
+                CF_UPDATE_FLAG_MARK_IN_SYNC
+            };
             unsafe {
+                let _ = CfUpdatePlaceholder(
+                    h,
+                    None,
+                    Some(identity.as_ptr() as *const c_void),
+                    identity.len() as u32,
+                    None,
+                    update_flags,
+                    None,
+                    None,
+                );
                 let _ = CfSetInSyncState(h, CF_IN_SYNC_STATE_IN_SYNC, CF_SET_IN_SYNC_FLAG_NONE, None);
             }
         }
@@ -522,6 +539,7 @@ mod win_impl {
     }
 
     struct SessionContext {
+        root_path: std::path::PathBuf,
         runtime: Handle,
         http: reqwest::Client,
         tokens: TokenManager,
@@ -544,7 +562,10 @@ mod win_impl {
             space_dav_urls: HashMap<String, String>,
         ) -> Result<Self> {
             let root_h = HSTRING::from(root_path.as_os_str());
+            let clean_root = std::fs::canonicalize(root_path)
+                .unwrap_or_else(|_| root_path.to_path_buf());
             let ctx = Arc::new(SessionContext {
+                root_path: clean_root,
                 runtime,
                 http,
                 tokens,
@@ -640,11 +661,42 @@ mod win_impl {
             info.FileIdentity as *const u8,
             info.FileIdentityLength as usize,
         );
-        let Ok(identity) = FileIdentity::decode(id_slice) else {
-            return;
-        };
-        let Some(dav_url) = ctx.space_dav_urls.get(&identity.space_id).cloned() else {
-            return;
+        let (dav_url, rel_path) = if let Ok(identity) = FileIdentity::decode(id_slice) {
+            let Some(u) = ctx.space_dav_urls.get(&identity.space_id).cloned() else {
+                return;
+            };
+            (u, identity.rel_path)
+        } else {
+            // Fallback for migrated placeholders whose FileIdentity hasn't been rewritten yet.
+            let norm = if !info.NormalizedPath.is_null() {
+                info.NormalizedPath.to_string().unwrap_or_default()
+            } else {
+                return;
+            };
+            let root_str = ctx
+                .root_path
+                .to_string_lossy()
+                .strip_prefix(r"\\?\")
+                .map(ToString::to_string)
+                .unwrap_or_else(|| ctx.root_path.to_string_lossy().to_string());
+            let root_no_drive = root_str
+                .split_once(':')
+                .map(|(_, rest)| rest)
+                .unwrap_or(&root_str)
+                .trim_start_matches('\\');
+            let norm_clean = norm.trim_start_matches('\\');
+            let rel = norm_clean
+                .strip_prefix(root_no_drive)
+                .unwrap_or(norm_clean)
+                .trim_start_matches('\\')
+                .replace('\\', "/");
+            let Some(u) = ctx.space_dav_urls.values().next().cloned() else {
+                return;
+            };
+            if rel.is_empty() {
+                return;
+            }
+            (u, rel)
         };
 
         let fetch = params.Anonymous.FetchData;
@@ -679,7 +731,7 @@ mod win_impl {
                             &http,
                             &tok,
                             &dav_url,
-                            &identity.rel_path,
+                            &rel_path,
                             &mut writer,
                             Some((req_offset, range_end)),
                         ) => r,
@@ -689,7 +741,7 @@ mod win_impl {
             };
 
             if let Err(err) = res {
-                tracing::error!("CFAPI hydration failed for {}: {err}", identity.rel_path);
+                tracing::error!("CFAPI hydration failed for {}: {err}", rel_path);
                 let _ = writer.complete_with_status(STATUS_UNSUCCESSFUL);
             } else {
                 let _ = writer.flush().await;
