@@ -92,6 +92,9 @@ pub struct SyncEngine {
     /// Remote deletions sent by the watcher recently (time, item count).
     /// Live remote deletions of the last minute, per space (mass-deletion guard).
     recent_live_deletes: Arc<std::sync::Mutex<HashMap<String, DeleteWindow>>>,
+    /// Passes in a row that failed as a whole (network, server down...): retried 10 s later,
+    /// 3 times at most, like the official client; then only the normal triggers.
+    failed_passes: Arc<std::sync::atomic::AtomicU32>,
     paused: Arc<AtomicBool>,
     snapshot_tx: watch::Sender<EngineSnapshot>,
     snapshot_rx: watch::Receiver<EngineSnapshot>,
@@ -117,6 +120,7 @@ impl SyncEngine {
             backends,
             activity: ActivityLog::default(),
             recent_live_deletes: Default::default(),
+            failed_passes: Default::default(),
             paused: Arc::new(AtomicBool::new(false)),
             snapshot_tx,
             snapshot_rx,
@@ -225,6 +229,11 @@ impl SyncEngine {
         let failed_items = self.db.failure_count().unwrap_or(0);
         let ops: u64 = all_stats.iter().map(|s| s.actions_executed as u64).sum();
         let fatal = first_fatal.is_some();
+        if fatal {
+            self.failed_passes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            self.failed_passes.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
 
         self.update_snapshot(|s| {
             // A pause requested during the pass stays visible.
@@ -242,6 +251,10 @@ impl SyncEngine {
             s.last_error = (!problems.is_empty()).then(|| problems.join("\n"));
         });
 
+        tracing::info!(
+            "sync pass done in {elapsed} ms: {ops} actions, {failed_items} failing, {conflicts} conflicts{}",
+            if problems.is_empty() { String::new() } else { format!(", problems: {}", problems.join(" | ")) }
+        );
         self.db.shrink_memory();
 
         match first_fatal {
@@ -264,11 +277,13 @@ impl SyncEngine {
                 Some(t) => self.tokens.refresh_rejected(t).await.is_ok(),
                 None => false,
             },
-            Err(CoreError::Protocol(oc_protocol::ProtocolError::Network(_)))
-                if oc_protocol::disable_http3() =>
-            {
-                tracing::warn!("HTTP/3 failed, falling back to HTTP/2 over TCP");
-                self.update_snapshot(|s| s.http3_active = false);
+            // A network error is retried once at once: pooled connections died with the
+            // network change (or HTTP/3 was just given up), a new connection usually works.
+            Err(CoreError::Protocol(oc_protocol::ProtocolError::Network(e))) => {
+                tracing::warn!("network error, retrying the pass once: {e}");
+                oc_protocol::disable_http3();
+                self.update_snapshot(|s| s.http3_active = oc_protocol::http3_active());
+                tokio::time::sleep(Duration::from_millis(500)).await;
                 true
             }
             _ => false,
@@ -1048,11 +1063,18 @@ impl SyncEngine {
             let retry_in = if self.is_paused() {
                 None
             } else {
-                self.db
+                let item_retry = self
+                    .db
                     .next_retry_in_secs()
                     .ok()
                     .flatten()
-                    .map(|s| Duration::from_secs(s.max(1)))
+                    .map(|s| Duration::from_secs(s.max(1)));
+                let failed = self.failed_passes.load(std::sync::atomic::Ordering::Relaxed);
+                let pass_retry = (1..=3).contains(&failed).then_some(Duration::from_secs(10));
+                match (item_retry, pass_retry) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                }
             };
             tokio::select! {
                 _ = tokio::time::sleep(retry_in.unwrap_or(Duration::MAX)), if retry_in.is_some() => {
@@ -1117,6 +1139,24 @@ impl SyncEngine {
     }
 }
 
+/// One log line per action: what is done to which path.
+fn describe_action(a: &SyncAction) -> String {
+    match a {
+        SyncAction::CreateLocalDir { rel_path, .. } => format!("create local folder '{rel_path}'"),
+        SyncAction::CreateRemoteDir { rel_path } => format!("create remote folder '{rel_path}'"),
+        SyncAction::MoveRemote { from_rel_path, to_rel_path } => {
+            format!("move on server '{from_rel_path}' -> '{to_rel_path}'")
+        }
+        SyncAction::DownloadFile { item } => format!("download '{}' ({} bytes)", item.rel_path, item.size),
+        SyncAction::UploadFile { rel_path, baseline_etag } => {
+            format!("upload '{rel_path}'{}", if baseline_etag.is_some() { "" } else { " (new)" })
+        }
+        SyncAction::DeleteLocal { rel_path } => format!("delete local '{rel_path}'"),
+        SyncAction::DeleteRemote { rel_path } => format!("delete on server '{rel_path}'"),
+        SyncAction::ResolveConflict { item, reason } => format!("conflict on '{}': {reason}", item.rel_path),
+    }
+}
+
 /// Live remote deletions of one space: (when, how many).
 type DeleteWindow = Vec<(Instant, usize)>;
 
@@ -1132,6 +1172,7 @@ async fn execute_action_detached(
     tus_threshold_bytes: u64,
     action: SyncAction,
 ) -> Result<()> {
+    tracing::info!("[{}] {}", space.name, describe_action(&action));
     let token = tokens.access_token().await?;
 
     match action {
@@ -1264,8 +1305,13 @@ async fn execute_action_detached(
             }
         }
         SyncAction::DownloadFile { item } => {
+            // The local file may only be replaced if it is still the one last synced.
+            let local_baseline = db
+                .get_item(&space.space_id, &item.rel_path)?
+                .filter(|b| !b.is_dir)
+                .map(|b| (b.local_size, b.local_mtime));
             let (sha1, mtime) = backend
-                .download_item(http, &token, &space.dav_url, &space.local_path, &item)
+                .download_item(http, &token, &space.dav_url, &space.local_path, &item, local_baseline)
                 .await?;
             let target = space
                 .local_path
@@ -1313,6 +1359,7 @@ async fn execute_action_detached(
             }
             let meta = tokio::fs::metadata(&full_path).await?;
             let size = meta.len();
+            let modified_before = meta.modified().ok();
             let mtime = meta
                 .modified()
                 .ok()
@@ -1395,9 +1442,18 @@ async fn execute_action_detached(
                         }
                     };
                     let rel_copy = rel_path.clone();
-                    let _ = backend
-                        .mark_in_sync(&space.local_path, &space.space_id, &remote_id, &rel_copy)
-                        .await;
+                    // Edited while it was being sent (as the official client checks): what the
+                    // server got may mix both versions. The baseline keeps the state read before
+                    // the upload, so the next pass sends the file again, with no conflict.
+                    let after = tokio::fs::metadata(&full_path).await.ok();
+                    let changed_meanwhile = after
+                        .map(|m| m.len() != size || m.modified().ok() != modified_before)
+                        .unwrap_or(true);
+                    if !changed_meanwhile {
+                        let _ = backend
+                            .mark_in_sync(&space.local_path, &space.space_id, &remote_id, &rel_copy)
+                            .await;
+                    }
                     db.upsert_item(&SyncedItem {
                         space_id: space.space_id.clone(),
                         rel_path,
@@ -1409,6 +1465,11 @@ async fn execute_action_detached(
                         local_sha1: Some(sha1),
                         sync_state: "synced".into(),
                     })?;
+                    if changed_meanwhile {
+                        return Err(crate::CoreError::Retry(format!(
+                            "modifié pendant l'envoi, renvoyé au prochain passage : {rel_copy}"
+                        )));
+                    }
                     activity.push(
                         ActivityKind::Upload,
                         &space.name,
@@ -1452,6 +1513,7 @@ async fn execute_action_detached(
                                 &space.dav_url,
                                 &space.local_path,
                                 &remote_item,
+                                None,
                             )
                             .await?;
                         db.upsert_item(&SyncedItem {
@@ -1598,7 +1660,7 @@ async fn execute_action_detached(
             // Local folder vs remote file: the folder was moved aside as a whole.
             db.delete_subtree(&space.space_id, &item.rel_path)?;
             let (sha1, mtime) = backend
-                .download_item(http, &token, &space.dav_url, &space.local_path, &item)
+                .download_item(http, &token, &space.dav_url, &space.local_path, &item, None)
                 .await?;
             db.upsert_item(&SyncedItem {
                 space_id: space.space_id.clone(),

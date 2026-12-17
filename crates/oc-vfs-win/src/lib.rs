@@ -114,7 +114,7 @@ mod win_impl {
 
         let info = StorageProviderSyncRootInfo::new()
             .map_err(|e| CoreError::Vfs(format!("StorageProviderSyncRootInfo::new: {e}")))?;
-        let id = format!("OpenCloudRS!default!{provider_id}");
+        let id = sync_root_id(provider_id);
         info.SetId(&HSTRING::from(id))
             .map_err(|e| CoreError::Vfs(e.to_string()))?;
         info.SetPath(&ifolder)
@@ -248,7 +248,20 @@ mod win_impl {
         Ok(())
     }
 
-    pub fn unregister_sync_root(root_path: &Path) -> Result<()> {
+    /// Id under which `register_sync_root` registers a folder for `provider_id` (the space id).
+    pub fn sync_root_id(provider_id: &str) -> String {
+        format!("OpenCloudRS!default!{provider_id}")
+    }
+
+    /// Unregisters a cloud folder. With the provider id, by its registration id (reliable even
+    /// if the folder is gone); the lookup by path is only a fallback.
+    pub fn unregister_sync_root(root_path: &Path, provider_id: Option<&str>) -> Result<()> {
+        if let Some(pid) = provider_id {
+            match unregister_sync_root_by_id(&sync_root_id(pid)) {
+                Ok(()) => return Ok(()),
+                Err(e) => tracing::warn!("unregister by id failed ({e}), trying by path"),
+            }
+        }
         let _com = ComScope::new();
         let abs_root = std::fs::canonicalize(root_path).unwrap_or_else(|_| root_path.to_path_buf());
         let clean_str = abs_root
@@ -893,15 +906,18 @@ mod win_impl {
         let ctx_ptr = info.CallbackContext as *const SessionContext;
         let ctx = &*ctx_ptr;
 
-        let identity = if info.FileIdentity.is_null() || info.FileIdentityLength == 0 {
-            None
+        let id_slice: &[u8] = if info.FileIdentity.is_null() || info.FileIdentityLength == 0 {
+            &[]
         } else {
-            let id_slice = std::slice::from_raw_parts(
-                info.FileIdentity as *const u8,
-                info.FileIdentityLength as usize,
-            );
-            FileIdentity::decode(id_slice).ok()
+            std::slice::from_raw_parts(info.FileIdentity as *const u8, info.FileIdentityLength as usize)
         };
+        let identity = FileIdentity::decode(id_slice).ok();
+        // Server file id: from our identity, or the raw identity (OpenCloud Desktop format).
+        let remote_id = match &identity {
+            Some(i) => Some(i.remote_id.clone()),
+            None => std::str::from_utf8(id_slice).ok().map(str::to_string),
+        }
+        .filter(|id| !id.is_empty() && oc_protocol::is_safe_rel_path(id));
         // The file's current path comes first: the identity keeps the path the placeholder had
         // when it was created, which a rename (here or on the server) makes stale. The
         // identity path is the fallback for a local rename not yet sent to the server.
@@ -917,21 +933,26 @@ mod win_impl {
             .as_ref()
             .map(|i| i.space_id.clone())
             .unwrap_or_else(|| ctx.space_id.clone());
-        let mut candidates: Vec<String> = Vec::new();
+        let Some(dav_url) = ctx.space_dav_urls.get(&space_id).cloned() else {
+            tracing::error!("CFAPI hydration: unknown space {space_id}");
+            fail_fetch(connection_key, transfer_key, req_offset, req_end - req_offset);
+            return;
+        };
+        // (WebDAV base, path) to try in order. First by file id (`/dav/spaces/<file id>`, as the
+        // official client does): right whatever renames happened on either side.
+        let mut candidates: Vec<(String, String)> = Vec::new();
+        if let (Some(id), Some(i)) = (&remote_id, dav_url.find("/dav/spaces/")) {
+            candidates.push((dav_url[..i + "/dav/spaces".len()].to_string(), id.clone()));
+        }
         if space_id == ctx.space_id {
-            candidates.extend(current);
+            candidates.extend(current.map(|c| (dav_url.clone(), c)));
         }
         if let Some(i) = identity {
-            if !candidates.contains(&i.rel_path) {
-                candidates.push(i.rel_path);
+            if !candidates.iter().any(|(_, p)| *p == i.rel_path) {
+                candidates.push((dav_url.clone(), i.rel_path));
             }
         }
-        let target = ctx
-            .space_dav_urls
-            .get(&space_id)
-            .cloned()
-            .filter(|_| !candidates.is_empty())
-            .map(|u| (u, candidates));
+        let target = Some((dav_url.clone(), candidates)).filter(|(_, c)| !c.is_empty());
         let Some((dav_url, candidates)) = target else {
             tracing::error!("CFAPI hydration: cannot resolve the requested file");
             fail_fetch(connection_key, transfer_key, req_offset, req_end - req_offset);
@@ -960,14 +981,14 @@ mod win_impl {
             let mut rel_path = String::new();
             let mut res = Err(oc_protocol::ProtocolError::NotFound(dav_url.clone()));
             if let Ok(tok) = tokens.access_token().await {
-                for candidate in candidates {
+                for (base, candidate) in candidates {
                     rel_path = candidate;
                     res = tokio::select! {
                         _ = cancel.cancelled() => Ok((0, None)),
                         r = download_to_writer(
                             &http,
                             &tok,
-                            &dav_url,
+                            &base,
                             &rel_path,
                             &mut writer,
                             Some((req_offset, req_end - 1)),
@@ -1171,9 +1192,9 @@ fn ready_to_send(buffered: usize, threshold: usize) -> usize {
 
 #[cfg(windows)]
 pub use win_impl::{
-    convert_or_mark_in_sync, create_placeholder_item, dehydrate_file, hydrate_file,
-    register_sync_root, set_pin_state, unregister_sync_root, unregister_sync_root_by_id,
-    CfapiSession,
+    classify_local_path, convert_or_mark_in_sync, create_placeholder_item, dehydrate_file,
+    hydrate_file, is_file_hydrated_on_disk, register_sync_root, set_pin_state, sync_root_id,
+    unregister_sync_root, unregister_sync_root_by_id, CfapiSession,
 };
 
 #[cfg(not(windows))]
@@ -1187,7 +1208,7 @@ pub fn register_sync_root(_root_path: &Path, _provider_id: &str, _display_name: 
 }
 
 #[cfg(not(windows))]
-pub fn unregister_sync_root(_root_path: &Path) -> Result<()> {
+pub fn unregister_sync_root(_root_path: &Path, _provider_id: Option<&str>) -> Result<()> {
     Err(CoreError::Vfs("Windows CFAPI is only available on Windows".into()))
 }
 
@@ -1235,6 +1256,7 @@ impl SyncBackend for VfsSyncBackend {
         space_dav_url: &str,
         root: &Path,
         item: &DavItem,
+        local_baseline: Option<(u64, i64)>,
     ) -> Result<(Option<String>, i64)> {
         let target = root.join(item.rel_path.replace('/', std::path::MAIN_SEPARATOR_STR));
         self.echo.suppress(&target);
@@ -1243,6 +1265,7 @@ impl SyncBackend for VfsSyncBackend {
             if target.exists() && !item.is_dir && win_impl::is_file_hydrated_on_disk(&target) {
                 // Hydrated/pinned file updated remotely -> stream new content & mark in-sync.
                 let parent = target.parent().unwrap_or(root);
+                oc_core::backend::ensure_free_space(parent, item.size)?;
                 let tmp = parent.join(format!(".oc-rs-tmp.{}", uuid::Uuid::new_v4()));
                 self.echo.suppress(&tmp);
                 // Removes the temporary file even if this task is cancelled mid-download.
@@ -1271,6 +1294,16 @@ impl SyncBackend for VfsSyncBackend {
                     // The download may outlast the echo window: suppress again just before.
                     self.echo.suppress(&target);
                     self.echo.suppress(&tmp);
+                    if let Some(expected) = item.sha1.as_deref().filter(|s| !s.is_empty()) {
+                        if !expected.eq_ignore_ascii_case(&sha1) {
+                            return Err(CoreError::Retry(format!(
+                                "contenu reçu corrompu (somme de contrôle) : {}",
+                                item.rel_path
+                            )));
+                        }
+                    }
+                    // Never overwrite an edit made while the new version was downloading.
+                    oc_core::backend::ensure_local_unchanged(&target, local_baseline)?;
                     // A read-only file cannot be replaced: lift the flag, put it back after.
                     let read_only = std::fs::metadata(&target).is_ok_and(|m| m.permissions().readonly());
                     if read_only {

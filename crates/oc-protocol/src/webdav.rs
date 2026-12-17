@@ -273,7 +273,7 @@ pub async fn propfind(
 fn stalled(url: &str) -> ProtocolError {
     ProtocolError::HttpStatus {
         status: 408,
-        body: format!("no data received for {}s: {url}", crate::STALL_TIMEOUT.as_secs()),
+        body: format!("no data received for {}s: {url}", crate::stall_timeout().as_secs()),
     }
 }
 
@@ -291,7 +291,7 @@ pub async fn download_to_writer<W: AsyncWrite + Unpin>(
         req = req.header("Range", format!("bytes={start}-{end_inclusive}"));
     }
 
-    let resp = tokio::time::timeout(crate::REQUEST_TIMEOUT, crate::apply_streaming_transport(req, &url).send())
+    let resp = tokio::time::timeout(crate::request_timeout(), crate::apply_streaming_transport(req, &url).send())
         .await
         .map_err(|_| stalled(&url))??;
     let status = resp.status();
@@ -331,7 +331,7 @@ pub async fn download_to_writer<W: AsyncWrite + Unpin>(
     let mut stream = resp.bytes_stream();
     let mut written: u64 = 0;
     while written < limit {
-        let Some(chunk) = tokio::time::timeout(crate::STALL_TIMEOUT, stream.next())
+        let Some(chunk) = tokio::time::timeout(crate::stall_timeout(), stream.next())
             .await
             .map_err(|_| stalled(&url))?
         else {

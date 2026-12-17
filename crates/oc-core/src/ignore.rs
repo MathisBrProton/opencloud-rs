@@ -76,21 +76,57 @@ impl IgnoreRules {
     }
 }
 
+/// Built-in exclusions: our own files, plus the fixed list of OpenCloud Desktop
+/// (`sync-exclude.lst`): temporary, lock and swap files of editors, and system files.
 fn is_builtin_ignored_segment(seg: &str) -> bool {
     let lower = seg.to_ascii_lowercase();
-    lower.starts_with(".sync_journal.db")
-        || lower.starts_with(".opencloudsync.log")
-        || lower.starts_with(".owncloudsync.log")
-        || lower.starts_with("._sync_")
-        || lower.starts_with(".sync_")
-        || lower.starts_with(".oc-rs-tmp.")
-        || lower.starts_with("~$")
-        || lower.ends_with(".tmp")
-        || lower.ends_with(".crdownload")
-        || lower.ends_with(".part")
-        || lower == "thumbs.db"
-        || lower == "desktop.ini"
-        || lower == ".ds_store"
+    let l = lower.as_str();
+    // `.*.*sw?` (vim swap files, `.*.sw?` included): a hidden name, then a dot, then
+    // anything ending with "sw" plus one character.
+    let vim_swap = l.strip_prefix('.').and_then(|r| r.split_once('.')).is_some_and(|(_, after)| {
+        let mut c = after.chars().rev();
+        c.next().is_some() && c.next() == Some('w') && c.next() == Some('s')
+    });
+    l.starts_with(".sync_journal.db")
+        || l.starts_with(".opencloudsync.log")
+        || l.starts_with(".owncloudsync.log")
+        || l.starts_with(".sync_")
+        || l.starts_with(".oc-rs-tmp.")
+        || l.starts_with("~$")
+        || l.starts_with(".~lock.")
+        || l.starts_with("._")
+        || l.ends_with('~')
+        || l.contains(".~")
+        || l.ends_with(".tmp")
+        || l.ends_with(".crdownload")
+        || l.ends_with(".part")
+        || l.ends_with(".filepart")
+        || l.ends_with(".kate-swp")
+        || l.ends_with(".unison")
+        || l.contains(".gnucash.tmp-")
+        || l.starts_with(".synkron.")
+        || l.starts_with(".symform")
+        || l.starts_with(".fuse_hidden")
+        || l.starts_with(".nfs")
+        || l.starts_with(".trash-") && l.ends_with(|c: char| c.is_ascii_digit())
+        || l.starts_with("icon\r")
+        || seg == "Icon\r"
+        || vim_swap
+        || matches!(
+            l,
+            "thumbs.db"
+                | "desktop.ini"
+                | ".ds_store"
+                | ".temporaryitems"
+                | ".trashes"
+                | ".documentrevisions-v100"
+                | ".trash"
+                | ".fseventd"
+                | ".apdisk"
+                | ".directory"
+                | ".sync.ffs_db"
+                | "my saved places."
+        )
 }
 
 #[cfg(test)]
@@ -106,5 +142,16 @@ mod tests {
         assert!(rules.is_ignored("debug.log"));
         assert!(rules.is_ignored("target/debug/app.exe"));
         assert!(!rules.is_ignored("docs/notes.md"));
+        // OpenCloud Desktop's fixed exclude list.
+        for name in [
+            "doc.txt~", ".~lock.rapport.odt#", "._photo.jpg", "~WRL0001.tmp", "a.filepart",
+            ".rapport.txt.swp", ".x.swo", "f.kate-swp", ".Trash-1000", ".Trashes", ".directory",
+            "copie.~1~", "My Saved Places.", ".nfs0001", ".fuse_hidden0001",
+        ] {
+            assert!(rules.is_ignored(name), "{name} must be ignored");
+        }
+        for name in ["swap.txt", "notes.sw", ".config", "Trash", "rapport final.docx", ".gitignore", "a.sw.txt"] {
+            assert!(!rules.is_ignored(name), "{name} must be synced");
+        }
     }
 }

@@ -7,7 +7,6 @@ use oc_daemon::ipc::{ping_daemon, run_ipc_server};
 use oc_daemon::runtime::{acquire_engine_instance, spawn_ui_window, DaemonRuntime};
 use oc_daemon::thumb_pipe::run_thumbnail_pipe_server;
 use oc_daemon::tray;
-use tracing_subscriber::EnvFilter;
 
 fn main() -> Result<()> {
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -20,11 +19,8 @@ fn main() -> Result<()> {
 }
 
 async fn async_main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .init();
+    // No console for this process: the log file is the only trace.
+    oc_daemon::logging::init(false);
 
     let cfg = AppConfig::load_or_default(&AppConfig::default_config_path())?;
     let no_auto_ui = std::env::var_os("OC_NO_AUTO_UI").is_some();

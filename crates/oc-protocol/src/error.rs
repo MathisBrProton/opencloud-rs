@@ -18,7 +18,7 @@ pub enum ProtocolError {
     #[error("rate limited (429), retry after {retry_after_secs:?}s")]
     RateLimited { retry_after_secs: Option<u64> },
 
-    #[error("unexpected HTTP status {status}: {body}")]
+    #[error("{}", http_status_message(*status, body))]
     HttpStatus { status: u16, body: String },
 
     #[error("network error: {0}")]
@@ -53,7 +53,9 @@ impl ProtocolError {
     pub fn is_retryable(&self) -> bool {
         match self {
             Self::Network(_) | Self::Locked | Self::RateLimited { .. } => true,
-            Self::HttpStatus { status, .. } => *status >= 500 || *status == 408,
+            // 507: server quota full, no use retrying every minute (growing delay instead,
+            // like the official client).
+            Self::HttpStatus { status, .. } => (*status >= 500 && *status != 507) || *status == 408,
             _ => false,
         }
     }
@@ -68,5 +70,13 @@ impl From<reqwest::Error> for ProtocolError {
             tracing::warn!("HTTP/3 transport failed ({e}): falling back to HTTP/2 over TCP");
         }
         ProtocolError::Network(e)
+    }
+}
+
+fn http_status_message(status: u16, body: &str) -> String {
+    match status {
+        507 => "espace insuffisant sur le serveur (quota atteint)".into(),
+        413 => "fichier trop volumineux pour le serveur".into(),
+        _ => format!("unexpected HTTP status {status}: {body}"),
     }
 }

@@ -50,6 +50,12 @@ struct MockServerInner {
     put_count: usize,
     inject_tus_patch_fail_once: bool,
     fail_get_once: std::collections::HashSet<String>,
+    /// GET of these paths returns altered content once (transfer corruption).
+    corrupt_get_once: std::collections::HashSet<String>,
+    /// GET of this path answers only after this delay.
+    slow_get: Option<(String, Duration)>,
+    /// PUT requests are answered only after this delay.
+    slow_put: Option<Duration>,
     /// When set, DAV requests must carry this bearer token (401 otherwise).
     required_token: Option<String>,
     token_refreshes: usize,
@@ -140,6 +146,9 @@ impl MockState {
                 put_count: 0,
                 inject_tus_patch_fail_once: false,
                 fail_get_once: Default::default(),
+                corrupt_get_once: Default::default(),
+                slow_get: None,
+                slow_put: None,
                 required_token: None,
                 token_refreshes: 0,
                 sse_tx,
@@ -305,14 +314,26 @@ async fn handle_dav(
     }
 
     if method == Method::GET {
+        let delay = {
+            let inner = state.inner.lock().unwrap();
+            inner.slow_get.as_ref().filter(|(p, _)| *p == rel_path).map(|(_, d)| *d)
+        };
+        if let Some(d) = delay {
+            tokio::time::sleep(d).await;
+        }
         let mut inner = state.inner.lock().unwrap();
+        let corrupt = inner.corrupt_get_once.remove(&rel_path);
         if inner.fail_get_once.remove(&rel_path) {
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
         let Some(f) = inner.files.get(&rel_path) else {
             return StatusCode::NOT_FOUND.into_response();
         };
-        let mut resp = (StatusCode::OK, f.data.clone()).into_response();
+        let mut data = f.data.clone();
+        if corrupt {
+            data[0] ^= 0xFF;
+        }
+        let mut resp = (StatusCode::OK, data).into_response();
         resp.headers_mut().insert(
             "etag",
             HeaderValue::from_str(&format!("\"{}\"", f.etag)).unwrap(),
@@ -321,6 +342,10 @@ async fn handle_dav(
     }
 
     if method == Method::PUT {
+        let delay = state.inner.lock().unwrap().slow_put;
+        if let Some(d) = delay {
+            tokio::time::sleep(d).await;
+        }
         let mut inner = state.inner.lock().unwrap();
         inner.put_count += 1;
         if let Some(if_match) = headers.get("if-match").and_then(|v| v.to_str().ok()) {
@@ -636,6 +661,122 @@ async fn test_failing_file_does_not_block_others_and_is_retried() {
     let snap = engine.subscribe_status().borrow().clone();
     assert_eq!(snap.failed_items, 0);
     assert!(snap.last_error.is_none());
+}
+
+#[tokio::test]
+async fn test_corrupted_download_is_rejected_and_retried() {
+    let (mock, url) = MockState::start().await;
+    mock.inner.lock().unwrap().put_file("doc.txt", b"contenu exact".to_vec());
+    mock.inner.lock().unwrap().corrupt_get_once.insert("doc.txt".into());
+    let tmp = tempfile::tempdir().unwrap();
+    let engine = make_engine(&url, tmp.path(), 10_000_000);
+
+    // Checksum differs from the server's: nothing written, no temporary file left.
+    let stats = engine.sync_all_once(false).await.unwrap();
+    assert_eq!(stats[0].failed, 1);
+    let names: Vec<_> = std::fs::read_dir(tmp.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
+    assert!(names.is_empty(), "nothing may be written from a corrupted download: {names:?}");
+
+    // Transient: retried on the next pass, and right this time.
+    let stats = engine.sync_all_once(false).await.unwrap();
+    assert_eq!(stats[0].failed, 0);
+    assert_eq!(std::fs::read(tmp.path().join("doc.txt")).unwrap(), b"contenu exact");
+}
+
+#[tokio::test]
+async fn test_local_edit_during_download_is_never_overwritten() {
+    let (mock, url) = MockState::start().await;
+    mock.inner.lock().unwrap().put_file("doc.txt", b"v1".to_vec());
+    let tmp = tempfile::tempdir().unwrap();
+    let engine = Arc::new(make_engine(&url, tmp.path(), 10_000_000));
+    engine.sync_all_once(false).await.unwrap();
+    let local = tmp.path().join("doc.txt");
+    assert_eq!(std::fs::read(&local).unwrap(), b"v1");
+
+    // A new server version, slow to download; the user edits the file meanwhile.
+    {
+        let mut inner = mock.inner.lock().unwrap();
+        inner.put_file("doc.txt", b"v2 serveur".to_vec());
+        inner.slow_get = Some(("doc.txt".into(), Duration::from_millis(800)));
+    }
+    let e = engine.clone();
+    let pass = tokio::spawn(async move { e.sync_all_once(false).await.unwrap() });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    std::fs::write(&local, b"edition locale pendant le telechargement").unwrap();
+    pass.await.unwrap();
+    assert_eq!(std::fs::read(&local).unwrap(), b"edition locale pendant le telechargement");
+
+    // Next passes: both versions are kept, nothing lost.
+    mock.inner.lock().unwrap().slow_get = None;
+    for _ in 0..3 {
+        engine.sync_all_once(false).await.unwrap();
+    }
+    let mut contents: Vec<Vec<u8>> = std::fs::read_dir(tmp.path())
+        .unwrap()
+        .map(|e| std::fs::read(e.unwrap().path()).unwrap())
+        .collect();
+    contents.sort();
+    assert!(contents.contains(&b"v2 serveur".to_vec()), "server version kept");
+    assert!(contents.contains(&b"edition locale pendant le telechargement".to_vec()), "local edit kept");
+}
+
+#[tokio::test]
+async fn test_file_edited_during_upload_is_sent_again() {
+    let (mock, url) = MockState::start().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let engine = make_engine(&url, tmp.path(), 10_000_000);
+    engine.sync_all_once(false).await.unwrap();
+
+    // The upload is answered slowly: the file is edited while it is being sent.
+    let local = tmp.path().join("doc.txt");
+    std::fs::write(&local, vec![b'a'; 200_000]).unwrap();
+    mock.inner.lock().unwrap().slow_put = Some(Duration::from_millis(800));
+    let edit = {
+        let local = local.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            std::fs::write(&local, b"version finale").unwrap();
+        })
+    };
+    let stats = engine.sync_all_once(false).await.unwrap();
+    edit.await.unwrap();
+    assert_eq!(stats[0].failed, 1, "a file changed during its upload is not reported as synced");
+
+    // Next pass: the final version is sent, without any conflict copy.
+    mock.inner.lock().unwrap().slow_put = None;
+    let stats = engine.sync_all_once(false).await.unwrap();
+    assert_eq!(stats[0].failed, 0);
+    assert_eq!(mock.inner.lock().unwrap().files["doc.txt"].data, b"version finale");
+    assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 1, "no conflict copy");
+}
+
+#[tokio::test]
+async fn test_read_only_local_file_is_updated_and_stays_read_only() {
+    let (mock, url) = MockState::start().await;
+    mock.inner.lock().unwrap().put_file("ro.txt", b"v1".to_vec());
+    let tmp = tempfile::tempdir().unwrap();
+    let engine = make_engine(&url, tmp.path(), 10_000_000);
+    engine.sync_all_once(false).await.unwrap();
+    let local = tmp.path().join("ro.txt");
+    let mut perm = std::fs::metadata(&local).unwrap().permissions();
+    perm.set_readonly(true);
+    std::fs::set_permissions(&local, perm).unwrap();
+
+    mock.inner.lock().unwrap().put_file("ro.txt", b"v2 serveur".to_vec());
+    let stats = engine.sync_all_once(false).await.unwrap();
+    assert_eq!(stats[0].failed, 0);
+    assert_eq!(std::fs::read(&local).unwrap(), b"v2 serveur");
+    assert!(std::fs::metadata(&local).unwrap().permissions().readonly(), "read-only flag kept");
+    assert_eq!(engine.sync_all_once(false).await.unwrap()[0].failed, 0);
+
+    // Deleted on the server: the read-only local copy goes too.
+    {
+        let mut inner = mock.inner.lock().unwrap();
+        inner.files.remove("ro.txt");
+        inner.bump_ancestors("ro.txt");
+    }
+    assert_eq!(engine.sync_all_once(false).await.unwrap()[0].failed, 0);
+    assert!(!local.exists(), "read-only file deleted like any other");
 }
 
 #[tokio::test]

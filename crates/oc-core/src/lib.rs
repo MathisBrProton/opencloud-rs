@@ -34,6 +34,11 @@ pub enum CoreError {
 
     #[error("vfs error: {0}")]
     Vfs(String),
+
+    /// A local condition that should clear soon (file in use, changed meanwhile, disk full):
+    /// retried after a short delay, never left waiting for hours.
+    #[error("{0}")]
+    Retry(String),
 }
 
 pub type Result<T> = std::result::Result<T, CoreError>;
@@ -57,6 +62,10 @@ impl CoreError {
                 p.is_retryable()
                     || matches!(p, oc_protocol::ProtocolError::HttpStatus { status: 425, .. })
             }
+            Self::Retry(_) => true,
+            // File opened by another program (Office...): retried every minute at most, so the
+            // change goes out soon after the program releases it.
+            Self::Io(e) => matches!(e.raw_os_error(), Some(32 | 33)),
             _ => false,
         }
     }

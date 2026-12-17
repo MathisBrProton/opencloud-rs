@@ -91,7 +91,7 @@ impl DaemonRuntime {
                 .iter()
                 .any(|n| n.mode == SyncMode::Vfs && n.local_path == old.local_path);
             if !kept {
-                if let Err(err) = oc_vfs_win::unregister_sync_root(&old.local_path) {
+                if let Err(err) = oc_vfs_win::unregister_sync_root(&old.local_path, Some(&old.space_id)) {
                     tracing::warn!("unregister {} failed: {err}", old.local_path.display());
                 }
             }

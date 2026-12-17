@@ -123,13 +123,15 @@ enum VfsCommand {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .init();
-
     let cli = Cli::parse();
+    // The long-running commands also write the log file; one-shot commands only print.
+    if matches!(cli.command, Commands::Daemon | Commands::Sync { .. }) {
+        oc_daemon::logging::init(true);
+    } else {
+        tracing_subscriber::fmt()
+            .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn")))
+            .init();
+    }
     match cli.command {
         Commands::Probe { server_url } => cmd_probe(&server_url).await,
         Commands::Login { server_url } => cmd_login(&server_url).await,
@@ -509,7 +511,7 @@ fn cmd_vfs(action: VfsCommand) -> Result<()> {
             println!("Registered Windows CFAPI sync root at {}", path.display());
         }
         VfsCommand::Unregister { path } => {
-            unregister_sync_root(&path)?;
+            unregister_sync_root(&path, None)?;
             println!("Unregistered Windows CFAPI sync root at {}", path.display());
         }
         VfsCommand::UnregisterId { id } => {

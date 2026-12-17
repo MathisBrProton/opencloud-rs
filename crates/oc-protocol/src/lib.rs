@@ -57,6 +57,32 @@ impl AuthExt for reqwest::RequestBuilder {
 
 /// Longest a bounded request (metadata, upload of one file or chunk) may take.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Test hook: overridden request/stall timeouts in milliseconds (0 = the constants above).
+static TEST_REQUEST_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static TEST_STALL_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Shortens the request and stall timeouts, so that fault-injection tests run in seconds.
+#[doc(hidden)]
+pub fn set_timeouts_for_tests(request: Duration, stall: Duration) {
+    use std::sync::atomic::Ordering::Relaxed;
+    TEST_REQUEST_MS.store(request.as_millis() as u64, Relaxed);
+    TEST_STALL_MS.store(stall.as_millis() as u64, Relaxed);
+}
+
+pub fn request_timeout() -> Duration {
+    match TEST_REQUEST_MS.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => REQUEST_TIMEOUT,
+        ms => Duration::from_millis(ms),
+    }
+}
+
+pub fn stall_timeout() -> Duration {
+    match TEST_STALL_MS.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => STALL_TIMEOUT,
+        ms => Duration::from_millis(ms),
+    }
+}
 /// Longest a download may stay without receiving any byte.
 /// Bound for small control requests (OIDC, Graph, capabilities): an identity provider that
 /// never answers must not hold the token refresh lock forever.
@@ -97,7 +123,7 @@ pub const STALL_TIMEOUT: Duration = Duration::from_secs(60);
 /// Bounded request: `apply_streaming_transport` plus a total timeout, so that a dead server
 /// or connection never blocks a sync pass forever.
 pub fn apply_data_transport(req: reqwest::RequestBuilder, url: &str) -> reqwest::RequestBuilder {
-    apply_streaming_transport(req.timeout(REQUEST_TIMEOUT), url)
+    apply_streaming_transport(req.timeout(request_timeout()), url)
 }
 
 /// Sends `req` over HTTP/3 when it targets the server HTTP/3 is active for, otherwise

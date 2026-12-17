@@ -30,3 +30,6 @@ tracing-subscriber.workspace = true
 [target.'cfg(windows)'.dependencies]
 tray-icon.workspace = true
 windows.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

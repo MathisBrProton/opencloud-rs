@@ -463,6 +463,22 @@ pub fn set_thumbnail_provider(
     Ok(())
 }
 
+/// Free bytes available to the user on the volume holding `dir` (None if unknown).
+#[cfg(windows)]
+pub fn free_disk_space(dir: &Path) -> Option<u64> {
+    use windows::core::HSTRING;
+    use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let mut free = 0u64;
+    // SAFETY: valid path string and out-pointer for the duration of the call.
+    unsafe { GetDiskFreeSpaceExW(&HSTRING::from(dir.as_os_str()), Some(&mut free), None, None) }.ok()?;
+    Some(free)
+}
+
+#[cfg(not(windows))]
+pub fn free_disk_space(_dir: &Path) -> Option<u64> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

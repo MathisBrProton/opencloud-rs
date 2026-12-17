@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
-use crate::Result;
+use crate::{CoreError, Result};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyncedItem {
@@ -38,11 +38,38 @@ pub struct SyncDb {
 }
 
 impl SyncDb {
+    /// Opens the journal. A corrupted one is set aside (`*.corrupt-<time>`) and recreated, as
+    /// the official client does: starting from an empty journal deletes nothing, files present
+    /// on both sides are compared by content.
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
+        match Self::open_checked(path) {
+            Err(CoreError::Sqlite(e)) if is_corruption(&e) => {
+                let aside = path.with_extension(format!("db.corrupt-{}", chrono::Utc::now().timestamp()));
+                tracing::error!("sync journal corrupted ({e}): set aside as {}, recreated", aside.display());
+                std::fs::rename(path, &aside)?;
+                for ext in ["-wal", "-shm"] {
+                    let mut side = path.as_os_str().to_owned();
+                    side.push(ext);
+                    let _ = std::fs::remove_file(std::path::PathBuf::from(side));
+                }
+                Self::open_checked(path)
+            }
+            other => other,
+        }
+    }
+
+    fn open_checked(path: &Path) -> Result<Self> {
         let conn = Connection::open(path)?;
+        let check: String = conn.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
+        if check != "ok" {
+            return Err(CoreError::Sqlite(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT),
+                Some(check),
+            )));
+        }
         conn.execute_batch(
             "
             PRAGMA journal_mode = WAL;
@@ -477,9 +504,49 @@ fn subtree_bounds(prefix: &str) -> (String, String) {
     (format!("{prefix}/"), format!("{prefix}0"))
 }
 
+fn is_corruption(e: &rusqlite::Error) -> bool {
+    matches!(
+        e.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase)
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn corrupted_journal_is_set_aside_and_recreated() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sync.db");
+        // Not a database at all.
+        std::fs::write(&path, vec![0x5Au8; 64 * 1024]).unwrap();
+        let db = SyncDb::open(&path).unwrap();
+        assert!(db.get_item("s", "a.txt").unwrap().is_none());
+        drop(db);
+        let names: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(names.iter().any(|n| n.starts_with("sync.db.corrupt-")), "{names:?}");
+
+        // A sound journal is kept as it is.
+        let db = SyncDb::open(&path).unwrap();
+        db.upsert_item(&SyncedItem {
+            space_id: "s".into(),
+            rel_path: "a.txt".into(),
+            is_dir: false,
+            remote_id: "id".into(),
+            etag: "e".into(),
+            local_mtime: 1,
+            local_size: 1,
+            local_sha1: None,
+            sync_state: "synced".into(),
+        })
+        .unwrap();
+        drop(db);
+        assert!(SyncDb::open(&path).unwrap().get_item("s", "a.txt").unwrap().is_some());
+    }
 
     #[test]
     fn sqlite_wal_crud_roundtrip() {
