@@ -17,7 +17,7 @@ use oc_protocol::capabilities::fetch_capabilities;
 use oc_protocol::graph::{create_public_link, list_spaces};
 use oc_protocol::normalize_server_url;
 use oc_protocol::sse::OPENCLOUD_SSE_PATH;
-use oc_vfs_win::{register_sync_root, unregister_sync_root};
+use oc_vfs_win::{register_sync_root, unregister_sync_root, unregister_sync_root_by_id};
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
 
@@ -106,6 +106,9 @@ enum VfsCommand {
     Unregister {
         #[arg(long)]
         path: PathBuf,
+    },
+    UnregisterId {
+        id: String,
     },
 }
 
@@ -429,6 +432,10 @@ fn cmd_vfs(action: VfsCommand) -> Result<()> {
         VfsCommand::Unregister { path } => {
             unregister_sync_root(&path)?;
             println!("Unregistered Windows CFAPI sync root at {}", path.display());
+        }
+        VfsCommand::UnregisterId { id } => {
+            unregister_sync_root_by_id(&id)?;
+            println!("Unregistered Windows CFAPI sync root id {id}");
         }
     }
     Ok(())

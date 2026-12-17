@@ -105,6 +105,16 @@ impl DaemonRuntime {
 
         #[cfg(windows)]
         {
+            if !vfs_roots.is_empty() && is_official_opencloud_running() {
+                let msg = "OpenCloud Desktop est actuellement ouvert — fermez-le pour éviter tout conflit VFS sur le même dossier.".to_string();
+                tracing::warn!("{msg}");
+                let _ = self.status_tx.send(EngineSnapshot {
+                    state: oc_core::engine::EngineState::Error,
+                    last_error: Some(msg),
+                    ..Default::default()
+                });
+                return Ok(());
+            }
             let mut sessions = Vec::new();
             let mut space_dav_urls = HashMap::new();
             for (_, sid, dav, _) in &vfs_roots {
@@ -208,6 +218,17 @@ impl DaemonRuntime {
         let _ = oc_core::win_integration::copy_to_clipboard(&url);
         Ok(url)
     }
+}
+
+#[cfg(windows)]
+fn is_official_opencloud_running() -> bool {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    std::process::Command::new("tasklist")
+        .args(["/FI", "IMAGENAME eq opencloud.exe", "/NH"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).to_ascii_lowercase().contains("opencloud.exe"))
 }
 
 /// Spawns `opencloud-rs-ui.exe` located alongside the current executable.

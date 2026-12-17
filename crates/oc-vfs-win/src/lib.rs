@@ -36,24 +36,24 @@ mod win_impl {
         CfConnectSyncRoot, CfConvertToPlaceholder, CfCreatePlaceholders, CfDehydratePlaceholder,
         CfDisconnectSyncRoot, CfExecute, CfGetPlaceholderInfo, CfHydratePlaceholder,
         CfRegisterSyncRoot, CfReportProviderProgress, CfSetInSyncState, CfSetPinState,
-        CfUnregisterSyncRoot, CfUpdatePlaceholder, CF_CALLBACK_INFO, CF_CALLBACK_PARAMETERS,
+        CfUnregisterSyncRoot, CF_CALLBACK_INFO, CF_CALLBACK_PARAMETERS,
         CF_CALLBACK_REGISTRATION, CF_CALLBACK_TYPE_CANCEL_FETCH_DATA, CF_CALLBACK_TYPE_FETCH_DATA,
-        CF_CALLBACK_TYPE_NONE, CF_CALLBACK_TYPE_NOTIFY_DEHYDRATE,
-        CF_CONNECT_FLAG_REQUIRE_FULL_FILE_PATH, CF_CONNECT_FLAG_REQUIRE_PROCESS_INFO,
-        CF_CONNECTION_KEY, CF_CONVERT_FLAG_MARK_IN_SYNC, CF_CREATE_FLAG_NONE,
-        CF_DEHYDRATE_FLAG_NONE, CF_HARDLINK_POLICY_NONE, CF_HYDRATE_FLAG_NONE,
-        CF_HYDRATION_POLICY, CF_HYDRATION_POLICY_FULL,
+        CF_CALLBACK_TYPE_NONE, CF_CALLBACK_TYPE_NOTIFY_DEHYDRATE, CF_CALLBACK_TYPE_NOTIFY_RENAME,
+        CF_CONNECT_FLAG_BLOCK_SELF_IMPLICIT_HYDRATION, CF_CONNECT_FLAG_REQUIRE_FULL_FILE_PATH,
+        CF_CONNECT_FLAG_REQUIRE_PROCESS_INFO, CF_CONNECTION_KEY, CF_CONVERT_FLAG_MARK_IN_SYNC,
+        CF_CREATE_FLAG_NONE, CF_DEHYDRATE_FLAG_NONE, CF_HARDLINK_POLICY_NONE,
+        CF_HYDRATE_FLAG_NONE, CF_HYDRATION_POLICY, CF_HYDRATION_POLICY_FULL,
         CF_HYDRATION_POLICY_MODIFIER_AUTO_DEHYDRATION_ALLOWED, CF_INSYNC_POLICY_TRACK_ALL,
         CF_IN_SYNC_STATE_IN_SYNC, CF_OPERATION_INFO, CF_OPERATION_PARAMETERS,
-        CF_OPERATION_PARAMETERS_0, CF_OPERATION_PARAMETERS_0_1, CF_OPERATION_PARAMETERS_0_6,
-        CF_OPERATION_TYPE_ACK_DEHYDRATE, CF_OPERATION_TYPE_TRANSFER_DATA, CF_PIN_STATE_PINNED,
+        CF_OPERATION_PARAMETERS_0, CF_OPERATION_PARAMETERS_0_1, CF_OPERATION_PARAMETERS_0_3,
+        CF_OPERATION_PARAMETERS_0_6, CF_OPERATION_TYPE_ACK_DEHYDRATE,
+        CF_OPERATION_TYPE_ACK_RENAME, CF_OPERATION_TYPE_TRANSFER_DATA, CF_PIN_STATE_PINNED,
         CF_PIN_STATE_UNPINNED, CF_PIN_STATE_UNSPECIFIED, CF_PLACEHOLDER_BASIC_INFO,
         CF_PLACEHOLDER_CREATE_FLAG_DISABLE_ON_DEMAND_POPULATION,
         CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC, CF_PLACEHOLDER_CREATE_INFO,
         CF_PLACEHOLDER_INFO_BASIC, CF_POPULATION_POLICY, CF_POPULATION_POLICY_ALWAYS_FULL,
         CF_POPULATION_POLICY_MODIFIER_NONE, CF_REGISTER_FLAG_UPDATE, CF_SET_IN_SYNC_FLAG_NONE,
         CF_SET_PIN_FLAG_NONE, CF_SYNC_POLICIES, CF_SYNC_REGISTRATION,
-        CF_UPDATE_FLAG_DISABLE_ON_DEMAND_POPULATION, CF_UPDATE_FLAG_MARK_IN_SYNC,
     };
     use windows::Win32::Storage::FileSystem::{
         CreateFileW, GetFileAttributesW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
@@ -82,6 +82,16 @@ mod win_impl {
         let ifolder: windows::Storage::IStorageFolder = folder
             .cast()
             .map_err(|e| CoreError::Vfs(format!("cast IStorageFolder: {e}")))?;
+
+        // Never overwrite an existing SyncRoot (e.g. OpenCloud Desktop's own registration).
+        if let Ok(existing) = StorageProviderSyncRootManager::GetSyncRootInformationForFolder(&ifolder) {
+            if let Ok(existing_id) = existing.Id() {
+                if !existing_id.is_empty() {
+                    tracing::info!("SyncRoot already registered ({}), reusing transparently", existing_id);
+                    return Ok(());
+                }
+            }
+        }
 
         let info = StorageProviderSyncRootInfo::new()
             .map_err(|e| CoreError::Vfs(format!("StorageProviderSyncRootInfo::new: {e}")))?;
@@ -190,6 +200,15 @@ mod win_impl {
         Ok(())
     }
 
+    pub fn unregister_sync_root_by_id(id: &str) -> Result<()> {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+        StorageProviderSyncRootManager::Unregister(&HSTRING::from(id))
+            .map_err(|e| CoreError::Vfs(format!("Unregister({id}) failed: {e}")))?;
+        Ok(())
+    }
+
     pub fn unregister_sync_root(root_path: &Path) -> Result<()> {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -254,13 +273,18 @@ mod win_impl {
         let parent_h = HSTRING::from(parent.as_os_str());
         let name_h = HSTRING::from(file_name);
 
-        let identity = FileIdentity {
-            space_id: space_id.to_string(),
-            remote_id: item.remote_id.clone(),
-            rel_path: item.rel_path.clone(),
-        }
-        .encode()
-        .map_err(|e| CoreError::Vfs(e.to_string()))?;
+        // Use OpenCloud Desktop's exact FileIdentity format (UTF-8 remote_id bytes).
+        let identity = if item.remote_id.is_empty() {
+            FileIdentity {
+                space_id: space_id.to_string(),
+                remote_id: item.remote_id.clone(),
+                rel_path: item.rel_path.clone(),
+            }
+            .encode()
+            .map_err(|e| CoreError::Vfs(e.to_string()))?
+        } else {
+            item.remote_id.as_bytes().to_vec()
+        };
 
         let win_time = unix_to_windows_filetime(item.mtime_unix);
         let (attrs, flags) = if item.is_dir {
@@ -352,24 +376,34 @@ mod win_impl {
             )
         };
         if conv_res.is_err() {
-            // Already a placeholder (e.g. migrated from official opencloud.exe) -> update identity & mark IN_SYNC.
-            let update_flags = if is_dir {
-                CF_UPDATE_FLAG_MARK_IN_SYNC | CF_UPDATE_FLAG_DISABLE_ON_DEMAND_POPULATION
-            } else {
-                CF_UPDATE_FLAG_MARK_IN_SYNC
+            // Already a placeholder (e.g. from OpenCloud Desktop): preserve PinState & FileIdentity, just mark IN_SYNC.
+            let prev_pin = {
+                let mut buf = [0u8; 512];
+                let mut returned = 0u32;
+                let ok = unsafe {
+                    CfGetPlaceholderInfo(
+                        h,
+                        CF_PLACEHOLDER_INFO_BASIC,
+                        buf.as_mut_ptr() as *mut c_void,
+                        buf.len() as u32,
+                        Some(&mut returned),
+                    )
+                    .is_ok()
+                };
+                if ok && returned as usize >= std::mem::size_of::<CF_PLACEHOLDER_BASIC_INFO>() {
+                    let basic = unsafe {
+                        std::ptr::read_unaligned(buf.as_ptr() as *const CF_PLACEHOLDER_BASIC_INFO)
+                    };
+                    Some(basic.PinState)
+                } else {
+                    None
+                }
             };
             unsafe {
-                let _ = CfUpdatePlaceholder(
-                    h,
-                    None,
-                    Some(identity.as_ptr() as *const c_void),
-                    identity.len() as u32,
-                    None,
-                    update_flags,
-                    None,
-                    None,
-                );
                 let _ = CfSetInSyncState(h, CF_IN_SYNC_STATE_IN_SYNC, CF_SET_IN_SYNC_FLAG_NONE, None);
+                if let Some(pin) = prev_pin {
+                    let _ = CfSetPinState(h, pin, CF_SET_PIN_FLAG_NONE, None);
+                }
             }
         }
         unsafe {
@@ -587,6 +621,10 @@ mod win_impl {
                     Callback: Some(on_notify_dehydrate),
                 },
                 CF_CALLBACK_REGISTRATION {
+                    Type: CF_CALLBACK_TYPE_NOTIFY_RENAME,
+                    Callback: Some(on_notify_rename),
+                },
+                CF_CALLBACK_REGISTRATION {
                     Type: CF_CALLBACK_TYPE_NONE,
                     Callback: None,
                 },
@@ -600,7 +638,9 @@ mod win_impl {
                     &root_h,
                     callbacks.as_ptr(),
                     Some(ctx_ptr),
-                    CF_CONNECT_FLAG_REQUIRE_PROCESS_INFO | CF_CONNECT_FLAG_REQUIRE_FULL_FILE_PATH,
+                    CF_CONNECT_FLAG_REQUIRE_PROCESS_INFO
+                        | CF_CONNECT_FLAG_REQUIRE_FULL_FILE_PATH
+                        | CF_CONNECT_FLAG_BLOCK_SELF_IMPLICIT_HYDRATION,
                 )
                 .map_err(|e| CoreError::Vfs(format!("CfConnectSyncRoot failed: {e}")))?
             };
@@ -649,11 +689,40 @@ mod win_impl {
         let _ = CfExecute(&op_info, &mut op_params);
     }
 
+    unsafe extern "system" fn on_notify_rename(
+        callback_info: *const CF_CALLBACK_INFO,
+        _callback_params: *const CF_CALLBACK_PARAMETERS,
+    ) {
+        let info = &*callback_info;
+        let op_info = CF_OPERATION_INFO {
+            StructSize: std::mem::size_of::<CF_OPERATION_INFO>() as u32,
+            Type: CF_OPERATION_TYPE_ACK_RENAME,
+            ConnectionKey: info.ConnectionKey,
+            TransferKey: info.TransferKey,
+            CorrelationVector: info.CorrelationVector,
+            SyncStatus: std::ptr::null(),
+            RequestKey: info.RequestKey,
+        };
+        let mut op_params = CF_OPERATION_PARAMETERS {
+            ParamSize: std::mem::size_of::<CF_OPERATION_PARAMETERS>() as u32,
+            Anonymous: CF_OPERATION_PARAMETERS_0 {
+                AckRename: CF_OPERATION_PARAMETERS_0_3 {
+                    Flags: Default::default(),
+                    CompletionStatus: STATUS_SUCCESS,
+                },
+            },
+        };
+        let _ = CfExecute(&op_info, &mut op_params);
+    }
+
     unsafe extern "system" fn on_fetch_data(
         callback_info: *const CF_CALLBACK_INFO,
         callback_params: *const CF_CALLBACK_PARAMETERS,
     ) {
         let info = &*callback_info;
+        if !info.ProcessInfo.is_null() && (*info.ProcessInfo).ProcessId == std::process::id() {
+            return;
+        }
         let params = &*callback_params;
         let ctx = &*(info.CallbackContext as *const SessionContext);
 
@@ -855,8 +924,14 @@ mod win_impl {
 #[cfg(windows)]
 pub use win_impl::{
     convert_or_mark_in_sync, create_placeholder_item, dehydrate_file, hydrate_file,
-    register_sync_root, set_pin_state, unregister_sync_root, CfapiSession,
+    register_sync_root, set_pin_state, unregister_sync_root, unregister_sync_root_by_id,
+    CfapiSession,
 };
+
+#[cfg(not(windows))]
+pub fn unregister_sync_root_by_id(_id: &str) -> Result<()> {
+    Err(CoreError::Vfs("Windows CFAPI is only available on Windows".into()))
+}
 
 #[cfg(not(windows))]
 pub fn register_sync_root(_root_path: &Path, _provider_id: &str, _display_name: &str) -> Result<()> {

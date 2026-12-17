@@ -79,6 +79,10 @@ impl IgnoreRules {
 fn is_builtin_ignored_segment(seg: &str) -> bool {
     let lower = seg.to_ascii_lowercase();
     lower.starts_with(".sync_journal.db")
+        || lower.starts_with(".opencloudsync.log")
+        || lower.starts_with(".owncloudsync.log")
+        || lower.starts_with("._sync_")
+        || lower.starts_with(".sync_")
         || lower.starts_with(".oc-rs-tmp.")
         || lower.starts_with("~$")
         || lower.ends_with(".tmp")
