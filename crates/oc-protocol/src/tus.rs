@@ -42,14 +42,16 @@ pub async fn upload_tus(
     let creation_url = encode_dav_path(space_dav_url, parent_rel);
     let metadata_hdr = build_tus_metadata(filename, mtime_unix, sha1_hex);
 
-    let create_resp = http
-        .post(&creation_url)
-        .bearer_auth(bearer_token)
-        .header("Tus-Resumable", "1.0.0")
-        .header("Upload-Length", total_len.to_string())
-        .header("Upload-Metadata", metadata_hdr)
-        .send()
-        .await?;
+    let create_resp = crate::apply_data_transport(
+        http.post(&creation_url)
+            .bearer_auth(bearer_token)
+            .header("Tus-Resumable", "1.0.0")
+            .header("Upload-Length", total_len.to_string())
+            .header("Upload-Metadata", metadata_hdr),
+        &creation_url,
+    )
+    .send()
+    .await?;
 
     let status = create_resp.status().as_u16();
     if status == 401 {
@@ -96,15 +98,17 @@ pub async fn upload_tus(
 
         let mut retries = 0u32;
         loop {
-            let patch_resp = http
-                .patch(&upload_url)
-                .bearer_auth(bearer_token)
-                .header("Tus-Resumable", "1.0.0")
-                .header("Content-Type", "application/offset+octet-stream")
-                .header("Upload-Offset", offset.to_string())
-                .body(buf[..read_total].to_vec())
-                .send()
-                .await;
+            let patch_resp = crate::apply_data_transport(
+                http.patch(&upload_url)
+                    .bearer_auth(bearer_token)
+                    .header("Tus-Resumable", "1.0.0")
+                    .header("Content-Type", "application/offset+octet-stream")
+                    .header("Upload-Offset", offset.to_string())
+                    .body(buf[..read_total].to_vec()),
+                &upload_url,
+            )
+            .send()
+            .await;
 
             match patch_resp {
                 Ok(resp) => {
@@ -164,12 +168,14 @@ pub async fn upload_tus(
 }
 
 async fn head_offset(http: &reqwest::Client, bearer_token: &str, upload_url: &str) -> Result<u64> {
-    let resp = http
-        .head(upload_url)
-        .bearer_auth(bearer_token)
-        .header("Tus-Resumable", "1.0.0")
-        .send()
-        .await?;
+    let resp = crate::apply_data_transport(
+        http.head(upload_url)
+            .bearer_auth(bearer_token)
+            .header("Tus-Resumable", "1.0.0"),
+        upload_url,
+    )
+    .send()
+    .await?;
     if !resp.status().is_success() {
         return Err(ProtocolError::Tus(format!(
             "HEAD offset failed ({})",

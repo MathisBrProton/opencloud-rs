@@ -236,14 +236,15 @@ pub async fn propfind(
 ) -> Result<Vec<DavItem>> {
     let url = encode_dav_path(space_dav_url, rel_path);
     let method = reqwest::Method::from_bytes(b"PROPFIND").expect("valid PROPFIND method");
-    let resp = http
-        .request(method, &url)
-        .bearer_auth(bearer_token)
-        .header("Depth", depth.to_string())
-        .header("Content-Type", "application/xml; charset=utf-8")
-        .body(PROPFIND_BODY)
-        .send()
-        .await?;
+    let req = crate::apply_data_transport(
+        http.request(method, &url)
+            .bearer_auth(bearer_token)
+            .header("Depth", depth.to_string())
+            .header("Content-Type", "application/xml; charset=utf-8")
+            .body(PROPFIND_BODY),
+        &url,
+    );
+    let resp = req.send().await?;
 
     let status = resp.status();
     if status.as_u16() == 401 {
@@ -273,7 +274,7 @@ pub async fn download_to_writer<W: AsyncWrite + Unpin>(
     range: Option<(u64, u64)>,
 ) -> Result<(u64, Option<String>)> {
     let url = encode_dav_path(space_dav_url, rel_path);
-    let mut req = http.get(&url).bearer_auth(bearer_token);
+    let mut req = crate::apply_data_transport(http.get(&url).bearer_auth(bearer_token), &url);
     if let Some((start, end_inclusive)) = range {
         req = req.header("Range", format!("bytes={start}-{end_inclusive}"));
     }
@@ -344,7 +345,7 @@ pub async fn upload_put(
         }
     }
 
-    let resp = req.body(body).send().await?;
+    let resp = crate::apply_data_transport(req.body(body), &url).send().await?;
     let status = resp.status();
     let resp_etag = resp
         .headers()
@@ -384,7 +385,12 @@ pub async fn mkcol(
 ) -> Result<()> {
     let url = encode_dav_path(space_dav_url, rel_path);
     let method = reqwest::Method::from_bytes(b"MKCOL").expect("valid MKCOL method");
-    let resp = http.request(method, &url).bearer_auth(bearer_token).send().await?;
+    let resp = crate::apply_data_transport(
+        http.request(method, &url).bearer_auth(bearer_token),
+        &url,
+    )
+    .send()
+    .await?;
     let status = resp.status().as_u16();
     match status {
         200..=299 | 405 => Ok(()),
@@ -405,7 +411,9 @@ pub async fn delete(
     rel_path: &str,
 ) -> Result<()> {
     let url = encode_dav_path(space_dav_url, rel_path);
-    let resp = http.delete(&url).bearer_auth(bearer_token).send().await?;
+    let resp = crate::apply_data_transport(http.delete(&url).bearer_auth(bearer_token), &url)
+        .send()
+        .await?;
     let status = resp.status().as_u16();
     match status {
         200..=299 | 404 => Ok(()),
@@ -430,13 +438,15 @@ pub async fn move_item(
     let from_url = encode_dav_path(space_dav_url, from_rel_path);
     let to_url = encode_dav_path(space_dav_url, to_rel_path);
     let method = reqwest::Method::from_bytes(b"MOVE").expect("valid MOVE method");
-    let resp = http
-        .request(method, &from_url)
-        .bearer_auth(bearer_token)
-        .header("Destination", to_url)
-        .header("Overwrite", if overwrite { "T" } else { "F" })
-        .send()
-        .await?;
+    let resp = crate::apply_data_transport(
+        http.request(method, &from_url)
+            .bearer_auth(bearer_token)
+            .header("Destination", to_url)
+            .header("Overwrite", if overwrite { "T" } else { "F" }),
+        &from_url,
+    )
+    .send()
+    .await?;
     let status = resp.status().as_u16();
     match status {
         200..=299 => Ok(()),
@@ -511,7 +521,10 @@ pub async fn fetch_thumbnail(
 
     let mut last_err = ProtocolError::NotFound(dav_url);
     for url in candidates {
-        let resp = match http.get(&url).bearer_auth(bearer_token).send().await {
+        let resp = match crate::apply_data_transport(http.get(&url).bearer_auth(bearer_token), &url)
+            .send()
+            .await
+        {
             Ok(r) => r,
             Err(e) => {
                 last_err = e.into();
