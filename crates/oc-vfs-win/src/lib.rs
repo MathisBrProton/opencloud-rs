@@ -304,6 +304,18 @@ mod win_impl {
             )
             .map_err(|e| CoreError::Vfs(format!("CfCreatePlaceholders failed: {e}")))?;
         }
+        info.Result.ok().map_err(|e| {
+            CoreError::Vfs(format!(
+                "CfCreatePlaceholders entry failed for {}: {e}",
+                item.rel_path
+            ))
+        })?;
+        if !full.exists() {
+            return Err(CoreError::Vfs(format!(
+                "placeholder missing on disk after CfCreatePlaceholders: {}",
+                full.display()
+            )));
+        }
         Ok(())
     }
 
@@ -827,6 +839,16 @@ impl SyncBackend for VfsSyncBackend {
         if !target.exists() {
             self.echo.suppress(&target);
             tokio::fs::create_dir_all(&target).await?;
+        }
+        #[cfg(windows)]
+        {
+            let sp = self.space_id.clone();
+            let rel = rel_path.to_string();
+            let tgt = target.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                win_impl::convert_or_mark_in_sync(&tgt, &sp, "", &rel)
+            })
+            .await;
         }
         Ok(())
     }

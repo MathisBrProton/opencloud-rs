@@ -272,41 +272,89 @@ impl SyncEngine {
                 .collect()
         };
 
-        // Ensure already-matching dirs created on both sides are recorded in baseline.
+        // Adopt matching existing local files/dirs into baseline without re-downloading or re-uploading.
         for (rel, loc) in &local_tree {
-            if loc.is_dir && !db_items.contains_key(rel) {
-                if let Some(rem) = remote_map.get(rel) {
-                    if rem.is_dir {
-                        self.db.upsert_item(&SyncedItem {
-                            space_id: space.space_id.clone(),
-                            rel_path: rel.clone(),
-                            is_dir: true,
-                            remote_id: rem.remote_id.clone(),
-                            etag: rem.etag.clone(),
-                            local_mtime: loc.mtime_unix,
-                            local_size: 0,
-                            local_sha1: None,
-                            sync_state: "synced".into(),
-                        })?;
-                    }
+            if db_items.contains_key(rel) {
+                continue;
+            }
+            let Some(rem) = remote_map.get(rel) else {
+                continue;
+            };
+            if loc.is_dir && rem.is_dir {
+                let _ = backend
+                    .mark_in_sync(&space.local_path, &space.space_id, &rem.remote_id, rel)
+                    .await;
+                self.db.upsert_item(&SyncedItem {
+                    space_id: space.space_id.clone(),
+                    rel_path: rel.clone(),
+                    is_dir: true,
+                    remote_id: rem.remote_id.clone(),
+                    etag: rem.etag.clone(),
+                    local_mtime: loc.mtime_unix,
+                    local_size: 0,
+                    local_sha1: None,
+                    sync_state: "synced".into(),
+                })?;
+            } else if !loc.is_dir && !rem.is_dir && loc.size == rem.size {
+                let full_p = space
+                    .local_path
+                    .join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+                let matches = if backend.is_vfs() {
+                    true
+                } else if let Some(r_sha1) = &rem.sha1 {
+                    sha1_file(&full_p)
+                        .await
+                        .is_ok_and(|l| l.eq_ignore_ascii_case(r_sha1))
+                } else {
+                    false
+                };
+                if matches {
+                    let _ = backend
+                        .mark_in_sync(&space.local_path, &space.space_id, &rem.remote_id, rel)
+                        .await;
+                    self.db.upsert_item(&SyncedItem {
+                        space_id: space.space_id.clone(),
+                        rel_path: rel.clone(),
+                        is_dir: false,
+                        remote_id: rem.remote_id.clone(),
+                        etag: rem.etag.clone(),
+                        local_mtime: loc.mtime_unix,
+                        local_size: loc.size,
+                        local_sha1: rem.sha1.clone(),
+                        sync_state: "synced".into(),
+                    })?;
                 }
             }
         }
 
-        let actions = plan_3way(&space.local_path, &db_items, &local_tree, &remote_map).await?;
+        let db_items = self.db.get_all_items(&space.space_id)?;
+        let raw_actions = plan_3way(&space.local_path, &db_items, &local_tree, &remote_map).await?;
+        let (actions, blocked_deletes) =
+            apply_mass_delete_guard(raw_actions, db_items.len(), local_tree.len());
+        if let Some(cnt) = blocked_deletes {
+            let msg = format!(
+                "Sécurité anti-suppression massive : {cnt} suppressions distantes bloquées"
+            );
+            tracing::error!("{msg}");
+            self.activity
+                .push(ActivityKind::Error, &space.name, "", 0, msg.clone());
+            self.update_snapshot(|s| s.last_error = Some(msg));
+        }
         let action_count = actions.len();
 
         self.execute_actions(space, backend, actions).await?;
 
-        // Refresh root ETag after our own mutations so the next check is a 1-request no-op.
-        let new_root = propfind(&self.http, &token, &space.dav_url, "", 0).await?;
-        if let Some(root_item) = new_root.first() {
-            if !root_item.etag.is_empty() {
-                self.db.set_space_root_etag(&space.space_id, &root_item.etag)?;
+        // Refresh root ETag only when no mass-delete safety block occurred.
+        if blocked_deletes.is_none() {
+            let new_root = propfind(&self.http, &token, &space.dav_url, "", 0).await?;
+            if let Some(root_item) = new_root.first() {
+                if !root_item.etag.is_empty() {
+                    self.db.set_space_root_etag(&space.space_id, &root_item.etag)?;
+                }
+            } else if !remote_scan.root_etag.is_empty() {
+                self.db
+                    .set_space_root_etag(&space.space_id, &remote_scan.root_etag)?;
             }
-        } else if !remote_scan.root_etag.is_empty() {
-            self.db
-                .set_space_root_etag(&space.space_id, &remote_scan.root_etag)?;
         }
 
         Ok(SpaceSyncStats {
@@ -647,6 +695,15 @@ async fn execute_action_detached(
             let (sha1, mtime) = backend
                 .download_item(http, &token, &space.dav_url, &space.local_path, &item)
                 .await?;
+            let target = space
+                .local_path
+                .join(item.rel_path.replace('/', std::path::MAIN_SEPARATOR_STR));
+            if !tokio::fs::try_exists(&target).await.unwrap_or(false) {
+                return Err(crate::CoreError::Io(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("downloaded item missing on disk: {}", target.display()),
+                )));
+            }
             let rel = item.rel_path.clone();
             let sz = item.size;
             db.upsert_item(&SyncedItem {
@@ -863,4 +920,54 @@ async fn execute_action_detached(
     }
 
     Ok(())
+}
+
+/// Circuit breaker preventing accidental mass remote deletion if local files/placeholders vanish.
+pub fn apply_mass_delete_guard(
+    actions: Vec<SyncAction>,
+    baseline_count: usize,
+    local_count: usize,
+) -> (Vec<SyncAction>, Option<usize>) {
+    let remote_delete_count = actions
+        .iter()
+        .filter(|a| matches!(a, SyncAction::DeleteRemote { .. }))
+        .count();
+
+    let triggered = (remote_delete_count > 25 && remote_delete_count * 5 >= baseline_count)
+        || (local_count == 0 && baseline_count > 5 && remote_delete_count > 0);
+
+    if triggered {
+        let filtered = actions
+            .into_iter()
+            .filter(|a| !matches!(a, SyncAction::DeleteRemote { .. }))
+            .collect();
+        (filtered, Some(remote_delete_count))
+    } else {
+        (actions, None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mass_delete_guard_blocks_runaway_deletes() {
+        let actions: Vec<SyncAction> = (0..30)
+            .map(|i| SyncAction::DeleteRemote {
+                rel_path: format!("f{i}.txt"),
+            })
+            .collect();
+        let (filtered, blocked) = apply_mass_delete_guard(actions, 50, 20);
+        assert_eq!(blocked, Some(30));
+        assert!(filtered.is_empty());
+
+        // Small intentional deletes (<= 25) are still allowed when local tree is non-empty.
+        let small = vec![SyncAction::DeleteRemote {
+            rel_path: "one.txt".into(),
+        }];
+        let (kept, blocked2) = apply_mass_delete_guard(small, 50, 49);
+        assert_eq!(blocked2, None);
+        assert_eq!(kept.len(), 1);
+    }
 }
