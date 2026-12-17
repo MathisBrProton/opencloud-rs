@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -18,9 +18,12 @@ use crate::config::{AppConfig, SpaceSyncConfig};
 use crate::conflict::preserve_local_conflict;
 use crate::db::{SyncDb, SyncedItem};
 use crate::ignore::IgnoreRules;
-use crate::planner::{plan_3way, scan_local_tree, scan_remote_targeted, SyncAction};
+use crate::planner::{
+    action_path, detect_remote_renames, local_name_problem, path_depth, plan_3way, scan_local_tree,
+    scan_remote_targeted, LocalScan, SyncAction,
+};
 use crate::watcher::{spawn_space_watcher, CoalescedKind, EchoSuppressor, SettledEvent};
-use crate::Result;
+use crate::{CoreError, Result};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -42,6 +45,9 @@ pub struct EngineSnapshot {
     pub conflict_count: usize,
     pub last_sync_duration_ms: u64,
     pub last_error: Option<String>,
+    /// Items currently failing (waiting for a retry).
+    #[serde(default)]
+    pub failed_items: usize,
 }
 
 impl Default for EngineSnapshot {
@@ -55,15 +61,23 @@ impl Default for EngineSnapshot {
             conflict_count: 0,
             last_sync_duration_ms: 0,
             last_error: None,
+            failed_items: 0,
         }
     }
 }
 
 #[derive(Debug, Clone)]
 pub struct SpaceSyncStats {
+    /// Actions that succeeded.
     pub actions_executed: usize,
     pub propfind_requests: usize,
     pub skipped_unchanged: bool,
+    /// Actions that failed this pass (recorded for a retry with backoff).
+    pub failed: usize,
+    /// Actions not attempted because their previous failure is still in backoff.
+    pub held_back: usize,
+    /// Remote deletions blocked by the mass-delete guard.
+    pub blocked_deletes: usize,
 }
 
 pub struct SyncEngine {
@@ -75,6 +89,9 @@ pub struct SyncEngine {
     pub echo: EchoSuppressor,
     pub backends: HashMap<String, Arc<dyn SyncBackend>>,
     pub activity: ActivityLog,
+    /// Remote deletions sent by the watcher recently (time, item count).
+    /// Live remote deletions of the last minute, per space (mass-deletion guard).
+    recent_live_deletes: Arc<std::sync::Mutex<HashMap<String, DeleteWindow>>>,
     paused: Arc<AtomicBool>,
     snapshot_tx: watch::Sender<EngineSnapshot>,
     snapshot_rx: watch::Receiver<EngineSnapshot>,
@@ -99,6 +116,7 @@ impl SyncEngine {
             echo,
             backends,
             activity: ActivityLog::default(),
+            recent_live_deletes: Default::default(),
             paused: Arc::new(AtomicBool::new(false)),
             snapshot_tx,
             snapshot_rx,
@@ -156,6 +174,11 @@ impl SyncEngine {
 
     /// Runs a single synchronization pass across all active spaces.
     pub async fn sync_all_once(&self, force_full: bool) -> Result<Vec<SpaceSyncStats>> {
+        self.sync_spaces(force_full, None).await
+    }
+
+    /// Syncs the active spaces (all, or only `only`), and publishes the outcome in the status.
+    async fn sync_spaces(&self, force_full: bool, only: Option<&[String]>) -> Result<Vec<SpaceSyncStats>> {
         if self.is_paused() {
             return Ok(Vec::new());
         }
@@ -163,46 +186,100 @@ impl SyncEngine {
         let t0 = Instant::now();
         let mut all_stats = Vec::new();
 
+        // One space failing (even fatally) must not stop the others.
+        let mut first_fatal = None;
+        let mut problems = Vec::new();
         for sp in &self.config.spaces {
-            if sp.paused {
+            if sp.paused || only.is_some_and(|ids| !ids.contains(&sp.space_id)) {
                 continue;
             }
-            match self.sync_space(sp, force_full).await {
-                Ok(stats) => all_stats.push(stats),
+            match self.sync_space_with_recovery(sp, force_full).await {
+                Ok(stats) => {
+                    if stats.failed + stats.held_back > 0 {
+                        problems.push(format!(
+                            "{} : {} élément(s) en erreur, nouvel essai automatique",
+                            sp.name,
+                            stats.failed + stats.held_back
+                        ));
+                    }
+                    if stats.blocked_deletes > 0 {
+                        problems.push(format!(
+                            "{} : sécurité anti-suppression massive, {} suppressions distantes bloquées",
+                            sp.name, stats.blocked_deletes
+                        ));
+                    }
+                    all_stats.push(stats);
+                }
                 Err(err) => {
                     tracing::error!("sync failed for space '{}': {err}", sp.name);
-                    let msg = err.to_string();
-                    self.activity.push(
-                        ActivityKind::Error,
-                        &sp.name,
-                        "",
-                        0,
-                        msg.clone(),
-                    );
-                    self.update_snapshot(|s| {
-                        s.state = EngineState::Error;
-                        s.last_error = Some(msg.clone());
-                    });
-                    return Err(err);
+                    self.activity
+                        .push(ActivityKind::Error, &sp.name, "", 0, err.to_string());
+                    problems.push(format!("{} : {err}", sp.name));
+                    first_fatal.get_or_insert(err);
                 }
             }
         }
 
         let elapsed = t0.elapsed().as_millis() as u64;
         let conflicts = self.db.unresolved_conflict_count().unwrap_or(0);
+        let failed_items = self.db.failure_count().unwrap_or(0);
         let ops: u64 = all_stats.iter().map(|s| s.actions_executed as u64).sum();
+        let fatal = first_fatal.is_some();
 
         self.update_snapshot(|s| {
-            s.state = EngineState::Idle;
+            // A pause requested during the pass stays visible.
+            s.state = if fatal {
+                EngineState::Error
+            } else if self.is_paused() {
+                EngineState::Paused
+            } else {
+                EngineState::Idle
+            };
             s.last_sync_duration_ms = elapsed;
             s.total_synced_ops += ops;
             s.conflict_count = conflicts;
-            s.last_error = None;
+            s.failed_items = failed_items;
+            s.last_error = (!problems.is_empty()).then(|| problems.join("\n"));
         });
 
         self.db.shrink_memory();
 
-        Ok(all_stats)
+        match first_fatal {
+            Some(err) => Err(err),
+            None => Ok(all_stats),
+        }
+    }
+
+    /// `sync_space`, retried once after the two failures that can be repaired on the spot:
+    /// a token refused by the server (refreshed), and HTTP/3 breaking (back to TCP).
+    async fn sync_space_with_recovery(
+        &self,
+        space: &SpaceSyncConfig,
+        force_full: bool,
+    ) -> Result<SpaceSyncStats> {
+        let token = self.tokens.access_token().await.ok();
+        let res = self.sync_space(space, force_full).await;
+        let retry = match &res {
+            Err(CoreError::Protocol(oc_protocol::ProtocolError::Unauthorized)) => match &token {
+                Some(t) => self.tokens.refresh_rejected(t).await.is_ok(),
+                None => false,
+            },
+            Err(CoreError::Protocol(oc_protocol::ProtocolError::Network(_)))
+                if oc_protocol::disable_http3() =>
+            {
+                tracing::warn!("HTTP/3 failed, falling back to HTTP/2 over TCP");
+                self.update_snapshot(|s| s.http3_active = false);
+                true
+            }
+            _ => false,
+        };
+        match (res, retry) {
+            (_, true) => self.sync_space(space, force_full).await,
+            (Err(CoreError::Protocol(oc_protocol::ProtocolError::Unauthorized)), false) => Err(
+                CoreError::Vfs("Session expirée ou refusée par le serveur : reconnectez-vous".into()),
+            ),
+            (res, false) => res,
+        }
     }
 
     /// Synchronizes one space using ETag-guided targeted WebDAV diff + 3-way reconciliation.
@@ -237,7 +314,10 @@ impl SyncEngine {
         )
         .await?;
 
-        let local_tree = scan_local_tree(&space.local_path, &ignore)?;
+        let local_scan = scan_local_tree(&space.local_path, &ignore)?;
+        let local_tree = local_scan.entries;
+        // Unreadable local paths: their content is unknown, never act on it.
+        let local_unknown = LocalScan { entries: HashMap::new(), unreadable: local_scan.unreadable };
 
         // Fast exit if neither remote root ETag nor local tree changed vs baseline.
         let has_local_changes = local_tree.iter().any(|(rel, loc)| {
@@ -251,14 +331,24 @@ impl SyncEngine {
         }) || db_items.keys().any(|k| !local_tree.contains_key(k));
 
         if remote_scan.unchanged && !has_local_changes {
+            // Nothing differs anywhere: a failure due for retry has nothing left to retry
+            // (e.g. the file was deleted meanwhile). Dropping it stops the retry timer.
+            for (path, (waiting, _)) in self.db.failures(&space.space_id)? {
+                if !waiting {
+                    self.db.clear_failure(&space.space_id, &path)?;
+                }
+            }
             return Ok(SpaceSyncStats {
                 actions_executed: 0,
                 propfind_requests: remote_scan.propfind_requests,
                 skipped_unchanged: true,
+                failed: 0,
+                held_back: 0,
+                blocked_deletes: 0,
             });
         }
 
-        let remote_map: HashMap<String, DavItem> = if remote_scan.unchanged {
+        let mut remote_map: HashMap<String, DavItem> = if remote_scan.unchanged {
             // Reconstruct remote map from baseline since remote root ETag did not change.
             db_items
                 .values()
@@ -286,6 +376,67 @@ impl SyncEngine {
                 .collect()
         };
 
+        // Remote names that cannot exist on this disk: reported once, never retried in a loop.
+        let unusable: Vec<(String, String)> = remote_map
+            .keys()
+            .filter_map(|p| local_name_problem(p).map(|why| (p.clone(), why)))
+            .collect();
+        if !unusable.is_empty() {
+            let known = self.db.failures(&space.space_id)?;
+            for (path, why) in &unusable {
+                remote_map.remove(path);
+                if unusable.iter().any(|(other, _)| path.starts_with(&format!("{other}/"))) {
+                    continue; // Reported through its parent.
+                }
+                let msg = format!("Non synchronisé : {why}");
+                if !known.contains_key(path) {
+                    self.activity
+                        .push(ActivityKind::Error, &space.name, path.clone(), 0, msg.clone());
+                }
+                self.db.note_permanent_issue(&space.space_id, path, &msg)?;
+            }
+        }
+
+        // Apply remote renames/moves locally before planning: download + delete would cost a
+        // full transfer, lose local state and, for a case-only rename on Windows (`Report.pdf`
+        // vs `report.pdf` are the same file), destroy the file.
+        let mut local_tree = local_tree;
+        let mut db_items = db_items;
+        let mut case_rename_failed = false;
+        if !remote_scan.unchanged {
+            let mut applied_any = false;
+            for _ in 0..8 {
+                let renames = detect_remote_renames(&db_items, &local_tree, &remote_map);
+                if renames.is_empty() {
+                    break;
+                }
+                let mut applied = false;
+                for (from, to) in renames {
+                    match self.rename_local(space, &from, &to).await {
+                        Ok(()) => applied = true,
+                        Err(err) => {
+                            case_rename_failed = true;
+                            tracing::warn!("local rename {from} -> {to} failed: {err}");
+                        }
+                    }
+                }
+                if !applied {
+                    break;
+                }
+                applied_any = true;
+                local_tree = scan_local_tree(&space.local_path, &ignore)?.entries;
+                db_items = self.db.get_all_items(&space.space_id)?;
+            }
+            if applied_any {
+                tracing::info!("applied remote renames locally for space '{}'", space.name);
+            }
+            // Depth cap reached (or nothing could be applied): do not record ETags that would
+            // hide the remaining renames until the next remote change.
+            if !detect_remote_renames(&db_items, &local_tree, &remote_map).is_empty() {
+                case_rename_failed = true;
+            }
+        }
+
         // Adopt matching existing local files/dirs into baseline without re-downloading or re-uploading.
         for (rel, loc) in &local_tree {
             if db_items.contains_key(rel) {
@@ -303,7 +454,8 @@ impl SyncEngine {
                     rel_path: rel.clone(),
                     is_dir: true,
                     remote_id: rem.remote_id.clone(),
-                    etag: rem.etag.clone(),
+                    // Not the remote ETag yet: children may still be unsynced (set after the pass).
+                    etag: String::new(),
                     local_mtime: loc.mtime_unix,
                     local_size: 0,
                     local_sha1: None,
@@ -313,7 +465,12 @@ impl SyncEngine {
                 let full_p = space
                     .local_path
                     .join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
-                let matches = if backend.is_vfs() {
+                // A cloud placeholder that is dehydrated or in sync holds the server content;
+                // any other file must prove it by its checksum (same size is not same content).
+                let in_sync_placeholder = backend.is_vfs()
+                    && backend.classify_local_event(&space.local_path, rel).await.ok()
+                        == Some(LocalChangeDecision::SkipInSync);
+                let matches = if in_sync_placeholder {
                     true
                 } else if let Some(r_sha1) = &rem.sha1 {
                     sha1_file(&full_p)
@@ -350,40 +507,156 @@ impl SyncEngine {
                 "Sécurité anti-suppression massive : {cnt} suppressions distantes bloquées"
             );
             tracing::error!("{msg}");
-            self.activity
-                .push(ActivityKind::Error, &space.name, "", 0, msg.clone());
-            self.update_snapshot(|s| s.last_error = Some(msg));
+            self.activity.push(ActivityKind::Error, &space.name, "", 0, msg);
         }
+        // Forget failures about items that exist nowhere any more.
+        if !remote_scan.unchanged {
+            let unusable_paths: HashSet<&str> = unusable.iter().map(|(p, _)| p.as_str()).collect();
+            self.db.prune_failures(&space.space_id, |p| {
+                remote_map.contains_key(p)
+                    || local_tree.contains_key(p)
+                    || db_items.contains_key(p)
+                    || unusable_paths.contains(p)
+            })?;
+        }
+
+        // Nothing under an unreadable local path is touched (it is not "deleted", it is unknown).
+        const UNREADABLE_MSG: &str = "Lecture locale impossible (accès refusé ?)";
+        for (path, (_, msg)) in self.db.failures(&space.space_id)? {
+            if msg == UNREADABLE_MSG && !local_unknown.unreadable.contains(&path) {
+                self.db.clear_failure(&space.space_id, &path)?;
+            }
+        }
+        let mut actions = actions;
+        for u in &local_unknown.unreadable {
+            self.db.note_permanent_issue(&space.space_id, u, UNREADABLE_MSG)?;
+        }
+        actions.retain(|a| {
+            let from = match a {
+                SyncAction::MoveRemote { from_rel_path, .. } => Some(from_rel_path.as_str()),
+                _ => None,
+            };
+            !local_unknown.is_unknown(action_path(a)) && !from.is_some_and(|f| local_unknown.is_unknown(f))
+        });
+
+        // Items still waiting for their retry time are left alone this pass.
+        let waiting: HashSet<String> = self
+            .db
+            .failures(&space.space_id)?
+            .into_iter()
+            .filter(|(_, (wait, _))| *wait)
+            .map(|(p, _)| p)
+            .collect();
+        let (actions, held): (Vec<_>, Vec<_>) = actions
+            .into_iter()
+            .partition(|a| !waiting.contains(action_path(a)));
         let action_count = actions.len();
-
-        self.execute_actions(space, backend, actions).await?;
-
-        // Refresh root ETag only when no mass-delete safety block occurred.
-        if blocked_deletes.is_none() {
-            let new_root = propfind(&self.http, &token, &space.dav_url, "", 0).await?;
-            if let Some(root_item) = new_root.first() {
-                if !root_item.etag.is_empty() {
-                    self.db.set_space_root_etag(&space.space_id, &root_item.etag)?;
+        // File <-> folder conflicts leave their subtree to the next pass: not complete yet.
+        let deferred: Vec<String> = actions
+            .iter()
+            .filter_map(|a| match a {
+                SyncAction::ResolveConflict { item, reason } if reason.starts_with("type") => {
+                    Some(item.rel_path.clone())
                 }
-            } else if !remote_scan.root_etag.is_empty() {
+                _ => None,
+            })
+            .collect();
+
+        let failed = self.execute_actions(space, backend, actions).await?;
+        let failed_count = failed.len();
+        let mut incomplete: Vec<String> = failed;
+        incomplete.extend(deferred);
+        incomplete.extend(held.iter().map(|a| action_path(a).to_string()));
+        incomplete.extend(local_unknown.unreadable.iter().cloned());
+
+        // A failing item that needed no action this pass is fine again.
+        {
+            let still: HashSet<&str> = incomplete.iter().map(String::as_str).collect();
+            for (path, _) in self.db.failures(&space.space_id)? {
+                if !still.contains(path.as_str()) && !unusable.iter().any(|(u, _)| *u == path) {
+                    self.db.clear_failure(&space.space_id, &path)?;
+                }
+            }
+        }
+
+        // Record the ETags *observed by the scan*, never ETags re-read afterwards, which would
+        // hide remote changes made by others during the pass. A directory ETag is only trusted
+        // once everything under it went through; the root one once the whole pass did.
+        if blocked_deletes.is_none() && !case_rename_failed && !remote_scan.unchanged {
+            let mut untrusted: HashSet<&str> = HashSet::new();
+            for p in &incomplete {
+                let mut cur = p.as_str();
+                untrusted.insert(cur);
+                while let Some((parent, _)) = cur.rsplit_once('/') {
+                    untrusted.insert(parent);
+                    cur = parent;
+                }
+            }
+            self.db.update_dir_etags(
+                &space.space_id,
+                remote_map
+                    .values()
+                    .filter(|r| r.is_dir && !r.etag.is_empty() && !untrusted.contains(r.rel_path.as_str()))
+                    .map(|r| (r.rel_path.as_str(), r.etag.as_str())),
+            )?;
+            if incomplete.is_empty() && !remote_scan.root_etag.is_empty() {
                 self.db
                     .set_space_root_etag(&space.space_id, &remote_scan.root_etag)?;
             }
         }
 
         Ok(SpaceSyncStats {
-            actions_executed: action_count,
+            actions_executed: action_count - failed_count,
             propfind_requests: remote_scan.propfind_requests,
             skipped_unchanged: false,
+            failed: failed_count,
+            held_back: held.len(),
+            blocked_deletes: blocked_deletes.unwrap_or(0),
         })
     }
 
+    /// Renames `from` to `to` on disk (two steps, as a case-only rename is a no-op on NTFS
+    /// otherwise) and moves its SQLite subtree, without echoing the change to the server.
+    async fn rename_local(&self, space: &SpaceSyncConfig, from: &str, to: &str) -> Result<()> {
+        let resolve = |rel: &str| {
+            space
+                .local_path
+                .join(rel.replace('/', std::path::MAIN_SEPARATOR_STR))
+        };
+        let src = resolve(from);
+        let dst = resolve(to);
+        let parent = dst.parent().unwrap_or(&space.local_path).to_path_buf();
+        let tmp = parent.join(format!(".oc-rs-tmp.{}", uuid::Uuid::new_v4()));
+        for p in [&src, &tmp, &dst] {
+            self.echo.suppress(p);
+        }
+        tokio::fs::create_dir_all(&parent).await?;
+        tokio::fs::rename(&src, &tmp).await?;
+        if let Err(err) = tokio::fs::rename(&tmp, &dst).await {
+            let _ = tokio::fs::rename(&tmp, &src).await;
+            return Err(err.into());
+        }
+        self.db.rename_subtree(&space.space_id, from, to)?;
+        self.activity.push(
+            ActivityKind::Info,
+            &space.name,
+            to,
+            0,
+            format!("Renommé sur le serveur depuis {from}"),
+        );
+        Ok(())
+    }
+
+    /// Runs the actions in dependency order. An item that fails is recorded for a later
+    /// retry (with backoff) and does not stop the others; only fatal errors (authentication,
+    /// server unreachable, journal) abort the pass. Returns the paths that failed.
     async fn execute_actions(
         &self,
         space: &SpaceSyncConfig,
         backend: Arc<dyn SyncBackend>,
         actions: Vec<SyncAction>,
-    ) -> Result<()> {
+    ) -> Result<Vec<String>> {
+        let failing = self.db.failures(&space.space_id)?;
         let mut moves = Vec::new();
         let mut dir_creates = Vec::new();
         let mut transfers = Vec::new();
@@ -401,24 +674,39 @@ impl SyncEngine {
                 _ => transfers.push(a),
             }
         }
+        // Whatever built the list (full plan or watcher fast path): parents before children,
+        // children deleted before their parent.
+        dir_creates.sort_by_key(|a| path_depth(action_path(a)));
+        deletes.sort_by_key(|a| std::cmp::Reverse(path_depth(action_path(a))));
 
-        // Phase 0: Remote WebDAV MOVEs sequentially before creates/transfers/deletes.
-        for a in moves {
-            self.execute_single_action(space, &backend, a).await?;
+        let mut failed = Vec::new();
+
+        // Phase 0 and 1: remote MOVEs, then directories, sequentially.
+        for a in moves.into_iter().chain(dir_creates) {
+            let path = action_path(&a).to_string();
+            let res = self.execute_single_action(space, &backend, a).await;
+            self.settle(space, &failing, &mut failed, path, res)?;
         }
+        // What lies under a move or folder that failed waits for the next pass (an upload to a
+        // path the server never got would only fail or create a stray copy).
+        let blocked: Vec<String> = failed.iter().map(|p| format!("{p}/")).collect();
+        let (transfers, deferred): (Vec<_>, Vec<_>) = transfers.into_iter().partition(|a| {
+            let p = action_path(a);
+            !failed.iter().any(|f| f == p) && !blocked.iter().any(|b| p.starts_with(b.as_str()))
+        });
+        failed.extend(deferred.iter().map(|a| action_path(a).to_string()));
 
-        // Phase 1: Directories sequentially in topological shallowest-first order.
-        for a in dir_creates {
-            self.execute_single_action(space, &backend, a).await?;
-        }
-
-        // Phase 2: File transfers concurrently up to `max_concurrent_transfers`.
+        // Phase 2: file transfers concurrently up to `max_concurrent_transfers`.
         let sem = Arc::new(Semaphore::new(
             self.config.performance.max_concurrent_transfers.max(1),
         ));
-        let mut handles = Vec::with_capacity(transfers.len());
+        let mut set = tokio::task::JoinSet::new();
+        let mut task_paths = HashMap::new();
+        let pending_transfers = transfers.len();
+        self.update_snapshot(|s| s.active_transfers = pending_transfers);
         for a in transfers {
             let permit = sem.clone().acquire_owned().await.expect("semaphore closed");
+            let path = action_path(&a).to_string();
             let sp = space.clone();
             let bk = backend.clone();
             let http = self.http.clone();
@@ -427,32 +715,73 @@ impl SyncEngine {
             let tokens = self.tokens.clone();
             let activity = self.activity.clone();
             let tus_thresh = self.config.performance.tus_threshold_bytes;
-            handles.push(tokio::spawn(async move {
+            let handle = set.spawn(async move {
                 let _permit = permit;
                 execute_action_detached(
-                    &http,
-                    &db,
-                    &echo,
-                    &tokens,
-                    &activity,
-                    &sp,
-                    &bk,
-                    tus_thresh,
-                    a,
+                    &http, &db, &echo, &tokens, &activity, &sp, &bk, tus_thresh, a,
                 )
                 .await
-            }));
+            });
+            task_paths.insert(handle.id(), path);
         }
-        for h in handles {
-            h.await.expect("transfer task panicked")?;
+        while let Some(joined) = set.join_next_with_id().await {
+            let (path, res) = match joined {
+                Ok((id, res)) => (task_paths.remove(&id).unwrap_or_default(), res),
+                Err(err) => (
+                    task_paths.remove(&err.id()).unwrap_or_default(),
+                    Err(CoreError::Vfs(format!("transfer task failed: {err}"))),
+                ),
+            };
+            let left = set.len();
+            self.update_snapshot(|s| s.active_transfers = left);
+            if let Err(fatal) = self.settle(space, &failing, &mut failed, path, res) {
+                set.abort_all();
+                while set.join_next().await.is_some() {}
+                self.update_snapshot(|s| s.active_transfers = 0);
+                return Err(fatal);
+            }
         }
 
-        // Phase 3: Deletes deepest-first.
+        // Phase 3: deletes, deepest first.
         for a in deletes {
-            self.execute_single_action(space, &backend, a).await?;
+            let path = action_path(&a).to_string();
+            let res = self.execute_single_action(space, &backend, a).await;
+            self.settle(space, &failing, &mut failed, path, res)?;
         }
 
-        Ok(())
+        Ok(failed)
+    }
+
+    /// Books the outcome of one action: clears a previous failure, records a new one, or
+    /// returns the error when it is fatal for the whole pass.
+    fn settle(
+        &self,
+        space: &SpaceSyncConfig,
+        failing: &HashMap<String, (bool, String)>,
+        failed: &mut Vec<String>,
+        path: String,
+        res: Result<()>,
+    ) -> Result<()> {
+        match res {
+            Ok(()) => {
+                if failing.contains_key(&path) {
+                    self.db.clear_failure(&space.space_id, &path)?;
+                }
+                Ok(())
+            }
+            Err(err) if err.is_fatal() => Err(err),
+            Err(err) => {
+                let msg = err.to_string();
+                let tries = self
+                    .db
+                    .record_failure(&space.space_id, &path, &msg, err.is_transient())?;
+                tracing::warn!("'{path}' failed (attempt {tries}): {msg}");
+                self.activity
+                    .push(ActivityKind::Error, &space.name, path.clone(), 0, msg);
+                failed.push(path);
+                Ok(())
+            }
+        }
     }
 
     async fn execute_single_action(
@@ -481,7 +810,6 @@ impl SyncEngine {
         space: &SpaceSyncConfig,
         events: Vec<SettledEvent>,
     ) -> Result<()> {
-        let token = self.tokens.access_token().await?;
         let backend = self
             .backends
             .get(&space.space_id)
@@ -491,6 +819,9 @@ impl SyncEngine {
         let mut actions = Vec::new();
 
         for ev in events {
+            if crate::conflict::is_conflict_copy(&ev.rel_path) && ev.kind != CoalescedKind::Delete {
+                continue; // Conflict copies stay on this device.
+            }
             match ev.kind {
                 CoalescedKind::Upsert => {
                     if backend
@@ -510,6 +841,12 @@ impl SyncEngine {
                             });
                         }
                     } else {
+                        // Same size and time as last synced: nothing new to send.
+                        if existing.as_ref().is_some_and(|b| {
+                            !b.is_dir && b.local_size == meta.size && b.local_mtime == meta.mtime_unix
+                        }) {
+                            continue;
+                        }
                         let base_etag = existing.map(|b| b.etag);
                         actions.push(SyncAction::UploadFile {
                             rel_path: ev.rel_path,
@@ -518,6 +855,29 @@ impl SyncEngine {
                     }
                 }
                 CoalescedKind::Delete => {
+                    // Safe-save (Office...) puts the file back right after "deleting" it: only a
+                    // path still absent now is a deletion.
+                    if let Some(meta) = backend.local_meta(&space.local_path, &ev.rel_path).await? {
+                        let existing = self.db.get_item(&space.space_id, &ev.rel_path)?;
+                        if meta.is_dir {
+                            if existing.is_none() {
+                                actions.push(SyncAction::CreateRemoteDir { rel_path: ev.rel_path });
+                            }
+                        } else if backend
+                            .classify_local_event(&space.local_path, &ev.rel_path)
+                            .await?
+                            != LocalChangeDecision::SkipInSync
+                            && !existing.as_ref().is_some_and(|b| {
+                                !b.is_dir && b.local_size == meta.size && b.local_mtime == meta.mtime_unix
+                            })
+                        {
+                            actions.push(SyncAction::UploadFile {
+                                rel_path: ev.rel_path,
+                                baseline_etag: existing.map(|b| b.etag),
+                            });
+                        }
+                        continue;
+                    }
                     if self.db.get_item(&space.space_id, &ev.rel_path)?.is_some() {
                         actions.push(SyncAction::DeleteRemote {
                             rel_path: ev.rel_path,
@@ -525,15 +885,22 @@ impl SyncEngine {
                     }
                 }
                 CoalescedKind::Rename { from_rel_path } => {
-                    if self
-                        .db
-                        .get_item(&space.space_id, &from_rel_path)?
-                        .is_some()
-                    {
+                    if let Some(from) = self.db.get_item(&space.space_id, &from_rel_path)? {
+                        let meta = backend.local_meta(&space.local_path, &ev.rel_path).await?;
+                        // Edited and renamed within the same burst: move, then send the content.
+                        let edited = meta.as_ref().is_some_and(|m| {
+                            !m.is_dir && (m.size != from.local_size || m.mtime_unix != from.local_mtime)
+                        });
                         actions.push(SyncAction::MoveRemote {
                             from_rel_path,
-                            to_rel_path: ev.rel_path,
+                            to_rel_path: ev.rel_path.clone(),
                         });
+                        if edited {
+                            actions.push(SyncAction::UploadFile {
+                                rel_path: ev.rel_path,
+                                baseline_etag: Some(from.etag),
+                            });
+                        }
                     } else if backend
                         .classify_local_event(&space.local_path, &ev.rel_path)
                         .await?
@@ -556,16 +923,65 @@ impl SyncEngine {
             }
         }
 
+        // Same mass-deletion guard as a full pass, counting everything under deleted folders.
+        if actions.iter().any(|a| matches!(a, SyncAction::DeleteRemote { .. })) {
+            let all = self.db.get_all_items(&space.space_id)?;
+            // Each synced item counted once, even when a folder and its children are both in
+            // the batch.
+            let roots: Vec<String> = actions
+                .iter()
+                .filter_map(|a| match a {
+                    SyncAction::DeleteRemote { rel_path } => Some(format!("{rel_path}/")),
+                    _ => None,
+                })
+                .collect();
+            let doomed = all
+                .keys()
+                .filter(|k| {
+                    let k = format!("{k}/");
+                    roots.iter().any(|r| k.starts_with(r.as_str()))
+                })
+                .count();
+            // Counted over a sliding window too: a deletion spread over several batches is
+            // still one mass deletion.
+            let now = Instant::now();
+            let recent = {
+                let mut w = self.recent_live_deletes.lock().expect("deletes window poisoned");
+                let w = w.entry(space.space_id.clone()).or_default();
+                w.retain(|(t, _)| now.duration_since(*t) < Duration::from_secs(60));
+                w.iter().map(|(_, n)| n).sum::<usize>()
+            };
+            let total = doomed + recent;
+            // Many items, or a whole small space emptied at once.
+            let whole_space = all.len() > 5 && total >= all.len() + recent;
+            if (total > 25 && total * 5 >= all.len() + recent) || whole_space {
+                actions.retain(|a| !matches!(a, SyncAction::DeleteRemote { .. }));
+                let msg = format!(
+                    "Sécurité anti-suppression massive : {doomed} suppressions distantes bloquées"
+                );
+                tracing::error!("{msg}");
+                self.activity.push(ActivityKind::Error, &space.name, "", 0, msg.clone());
+                self.update_snapshot(|s| s.last_error = Some(msg));
+            } else {
+                self.recent_live_deletes
+                    .lock()
+                    .expect("deletes window poisoned")
+                    .entry(space.space_id.clone())
+                    .or_default()
+                    .push((now, doomed));
+            }
+        }
+
         if !actions.is_empty() {
             let count = actions.len();
-            self.execute_actions(space, backend, actions).await?;
-            let new_root = propfind(&self.http, &token, &space.dav_url, "", 0).await?;
-            if let Some(root_item) = new_root.first() {
-                if !root_item.etag.is_empty() {
-                    self.db.set_space_root_etag(&space.space_id, &root_item.etag)?;
-                }
-            }
-            self.update_snapshot(|s| s.total_synced_ops += count as u64);
+            // No root ETag update here: re-reading it now would also mark as "seen" any
+            // remote change made by others since the last scan. The next pass checks it.
+            let failed = self.execute_actions(space, backend, actions).await?;
+            let failed_items = self.db.failure_count().unwrap_or(0);
+            self.update_snapshot(|s| {
+                s.total_synced_ops += (count - failed.len()) as u64;
+                s.failed_items = failed_items;
+            });
         }
         Ok(())
     }
@@ -627,9 +1043,27 @@ impl SyncEngine {
         fallback_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         loop {
+            // Wake up for the earliest scheduled retry of a failed item (at least 1 s apart).
+            // Paused: no retries either (checked again every minute).
+            let retry_in = if self.is_paused() {
+                None
+            } else {
+                self.db
+                    .next_retry_in_secs()
+                    .ok()
+                    .flatten()
+                    .map(|s| Duration::from_secs(s.max(1)))
+            };
             tokio::select! {
+                _ = tokio::time::sleep(retry_in.unwrap_or(Duration::MAX)), if retry_in.is_some() => {
+                    let _ = self.sync_all_once(false).await;
+                }
                 _ = cancel.cancelled() => {
                     tracing::info!("sync engine shutting down");
+                    // Receivers first, then the OS watchers: nothing can wait on a full
+                    // channel while a watcher thread is being stopped.
+                    drop(local_rx);
+                    drop(_watchers);
                     return Ok(());
                 }
                 Ok(()) = sse_status_rx.changed() => {
@@ -649,18 +1083,16 @@ impl SyncEngine {
                         }
                     }
 
-                    if target_spaces.is_empty() {
-                        let _ = self.sync_all_once(false).await;
-                    } else {
-                        for sp in &self.config.spaces {
-                            if !sp.paused && target_spaces.iter().any(|id| id == &sp.space_id) {
-                                let _ = self.sync_space(sp, false).await;
-                            }
-                        }
-                    }
+                    let only = (!target_spaces.is_empty()).then_some(target_spaces.as_slice());
+                    let _ = self.sync_spaces(false, only).await;
                 }
                 Some((space_id, batch)) = local_rx.recv() => {
-                    if !self.is_paused() {
+                    if batch.is_empty() {
+                        // The watcher lost events: look at the whole space again.
+                        if !self.is_paused() {
+                            let _ = self.sync_spaces(false, Some(std::slice::from_ref(&space_id))).await;
+                        }
+                    } else if !self.is_paused() {
                         if let Some(sp) = self.config.spaces.iter().find(|s| s.space_id == space_id) {
                             if let Err(err) = self.handle_local_events(sp, batch).await {
                                 tracing::warn!("local event sync error: {err}");
@@ -684,6 +1116,9 @@ impl SyncEngine {
         let _ = self.snapshot_tx.send(cur);
     }
 }
+
+/// Live remote deletions of one space: (when, how many).
+type DeleteWindow = Vec<(Instant, usize)>;
 
 #[allow(clippy::too_many_arguments)]
 async fn execute_action_detached(
@@ -711,7 +1146,8 @@ async fn execute_action_detached(
                 rel_path,
                 is_dir: true,
                 remote_id: item.remote_id,
-                etag: item.etag,
+                // Set after the whole pass succeeds, so a failed child is retried.
+                etag: String::new(),
                 local_mtime: meta.map(|m| m.mtime_unix).unwrap_or(item.mtime_unix),
                 local_size: 0,
                 local_sha1: None,
@@ -729,12 +1165,15 @@ async fn execute_action_detached(
             let _ = backend
                 .mark_in_sync(&space.local_path, &space.space_id, &remote_id, &rel_path)
                 .await;
+            // The folder may already have existed with content from someone else (405): its
+            // ETag re-read now is not "seen by a scan", so it is left empty to be looked into.
+            let _ = etag;
             db.upsert_item(&SyncedItem {
                 space_id: space.space_id.clone(),
                 rel_path,
                 is_dir: true,
                 remote_id,
-                etag,
+                etag: String::new(),
                 local_mtime: meta.map(|m| m.mtime_unix).unwrap_or(0),
                 local_size: 0,
                 local_sha1: None,
@@ -747,7 +1186,7 @@ async fn execute_action_detached(
         } => {
             ensure_remote_parents(http, db, &token, space, &to_rel_path).await?;
 
-            match move_item(http, &token, &space.dav_url, &from_rel_path, &to_rel_path, true).await
+            match move_item(http, &token, &space.dav_url, &from_rel_path, &to_rel_path, false).await
             {
                 Ok(()) => {
                     db.rename_subtree(&space.space_id, &from_rel_path, &to_rel_path)?;
@@ -757,7 +1196,12 @@ async fn execute_action_detached(
                             if let Ok(Some(mut existing)) =
                                 db.get_item(&space.space_id, &to_rel_path)
                             {
-                                existing.etag = remote_item.etag;
+                                // Keep the baseline ETag of a file (OpenCloud keeps it on MOVE):
+                                // a change made by someone else meanwhile then still shows up.
+                                // A folder is looked into again by the next scan.
+                                if existing.is_dir {
+                                    existing.etag = String::new();
+                                }
                                 if !remote_item.remote_id.is_empty() {
                                     existing.remote_id = remote_item.remote_id.clone();
                                 }
@@ -889,7 +1333,8 @@ async fn execute_action_detached(
                     &full_path,
                     mtime,
                     Some(&sha1),
-                    tus_threshold_bytes,
+                    baseline_etag.as_deref(),
+                    oc_protocol::tus::MAX_CHUNK,
                 )
                 .await
             } else {
@@ -927,18 +1372,27 @@ async fn execute_action_detached(
             }
 
             match upload_res {
-                Ok(maybe_etag) => {
-                    let (etag, remote_id) = match maybe_etag {
-                        Some(e) if !e.is_empty() => (e, String::new()),
-                        _ => propfind(http, &token, &space.dav_url, &rel_path, 0)
-                            .await
+                Ok(up) => {
+                    // Keep the file id: it identifies the file across renames and moves.
+                    let known_id = up.file_id.or_else(|| {
+                        db.get_item(&space.space_id, &rel_path)
                             .ok()
-                            .and_then(|v| {
-                                v.into_iter()
-                                    .next()
-                                    .map(|i| (i.etag, i.remote_id))
-                            })
-                            .unwrap_or_default(),
+                            .flatten()
+                            .map(|b| b.remote_id)
+                            .filter(|id| !id.is_empty())
+                    });
+                    let (etag, remote_id) = match (up.etag, known_id) {
+                        (Some(e), Some(id)) => (e, id),
+                        (etag, id) => {
+                            let info = propfind(http, &token, &space.dav_url, &rel_path, 0)
+                                .await
+                                .ok()
+                                .and_then(|v| v.into_iter().next());
+                            (
+                                etag.or_else(|| info.as_ref().map(|i| i.etag.clone())).unwrap_or_default(),
+                                id.or_else(|| info.map(|i| i.remote_id)).unwrap_or_default(),
+                            )
+                        }
                     };
                     let rel_copy = rel_path.clone();
                     let _ = backend
@@ -963,8 +1417,22 @@ async fn execute_action_detached(
                         "Envoyé",
                     );
                 }
-                Err(oc_protocol::ProtocolError::PreconditionFailed { .. }) => {
-                    // Remote changed concurrently! Preserve local conflict copy and download remote.
+                Err(oc_protocol::ProtocolError::HttpStatus { status: 403, .. })
+                    if baseline_etag.is_none() =>
+                {
+                    return Err(CoreError::Vfs(
+                        "Envoi refusé par le serveur : dossier en lecture seule pour vous".into(),
+                    ));
+                }
+                Err(err @ (oc_protocol::ProtocolError::PreconditionFailed { .. }
+                | oc_protocol::ProtocolError::HttpStatus { status: 403, .. })) => {
+                    // Changed on the server meanwhile (412), or read-only for this user (403):
+                    // keep the local version aside as a conflict copy and restore the server one.
+                    let reason = if matches!(err, oc_protocol::ProtocolError::PreconditionFailed { .. }) {
+                        "modifié sur le serveur pendant l'envoi"
+                    } else {
+                        "fichier en lecture seule sur le serveur"
+                    };
                     let remote_items = propfind(http, &token, &space.dav_url, &rel_path, 0).await?;
                     if let Some(remote_item) = remote_items.into_iter().next() {
                         preserve_local_conflict(
@@ -973,9 +1441,10 @@ async fn execute_action_detached(
                             &space.space_id,
                             &space.local_path,
                             &rel_path,
-                            "412 If-Match precondition failed during upload",
+                            reason,
                         )
                         .await?;
+                        activity.push(ActivityKind::Conflict, &space.name, rel_path.clone(), 0, reason);
                         let (dl_sha1, dl_mtime) = backend
                             .download_item(
                                 http,
@@ -1002,6 +1471,35 @@ async fn execute_action_detached(
             }
         }
         SyncAction::DeleteLocal { rel_path } => {
+            let base = db.get_item(&space.space_id, &rel_path)?;
+            let now = backend.local_meta(&space.local_path, &rel_path).await?;
+            let target = space.local_path.join(rel_path.replace('/', std::path::MAIN_SEPARATOR_STR));
+            match (&base, &now) {
+                // Edited since the scan: keep it, the next pass sends it back to the server.
+                (Some(b), Some(m))
+                    if !m.is_dir && (m.size != b.local_size || m.mtime_unix != b.local_mtime) =>
+                {
+                    db.delete_subtree(&space.space_id, &rel_path)?;
+                    return Ok(());
+                }
+                // Synced children are deleted before their folder; anything left (ignored or
+                // new files) is local data: keep the folder, it will be recreated remotely.
+                (_, Some(m))
+                    if m.is_dir
+                        && std::fs::read_dir(&target).map(|mut d| d.next().is_some()).unwrap_or(false) =>
+                {
+                    db.delete_subtree(&space.space_id, &rel_path)?;
+                    activity.push(
+                        ActivityKind::Info,
+                        &space.name,
+                        rel_path,
+                        0,
+                        "Dossier supprimé sur le serveur, conservé : il contient des fichiers non synchronisés",
+                    );
+                    return Ok(());
+                }
+                _ => {}
+            }
             backend.delete_local(&space.local_path, &rel_path).await?;
             db.delete_subtree(&space.space_id, &rel_path)?;
             activity.push(
@@ -1013,7 +1511,52 @@ async fn execute_action_detached(
             );
         }
         SyncAction::DeleteRemote { rel_path } => {
-            delete(http, &token, &space.dav_url, &rel_path).await?;
+            // OpenCloud ignores `If-Match` on DELETE: check the file was not changed by
+            // someone else since the scan, so that a newer version is never deleted.
+            let base = db.get_item(&space.space_id, &rel_path)?;
+            if base.as_ref().is_some_and(|b| b.is_dir)
+                && !remote_subtree_is_baseline(http, db, &token, space, &rel_path).await?
+            {
+                // Someone added or changed something in this folder: never delete it remotely.
+                return Err(oc_protocol::ProtocolError::PreconditionFailed { etag: None }.into());
+            }
+            if let Some(b) = base.as_ref().filter(|b| !b.is_dir && !b.etag.is_empty()) {
+                match propfind(http, &token, &space.dav_url, &rel_path, 0).await {
+                    Ok(v) => {
+                        if let Some(now) = v.first() {
+                            if now.etag != b.etag {
+                                return Err(oc_protocol::ProtocolError::PreconditionFailed {
+                                    etag: Some(now.etag.clone()),
+                                }
+                                .into());
+                            }
+                        }
+                    }
+                    Err(oc_protocol::ProtocolError::NotFound(_)) => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            match delete(http, &token, &space.dav_url, &rel_path).await {
+                Ok(()) => {}
+                Err(oc_protocol::ProtocolError::HttpStatus { status: 403, .. }) => {
+                    // Not allowed to delete: forget the baseline so that the next pass brings
+                    // the item back instead of leaving the two sides apart, and make that pass
+                    // look into its folders again (their ETag did not change on the server).
+                    db.delete_subtree(&space.space_id, &rel_path)?;
+                    let mut ancestors = Vec::new();
+                    let mut cur = rel_path.as_str();
+                    while let Some((parent, _)) = cur.rsplit_once('/') {
+                        ancestors.push((parent, ""));
+                        cur = parent;
+                    }
+                    db.update_dir_etags(&space.space_id, ancestors)?;
+                    db.set_space_root_etag(&space.space_id, "")?;
+                    return Err(CoreError::Vfs(
+                        "Suppression refusée par le serveur (droits insuffisants) : élément restauré".into(),
+                    ));
+                }
+                Err(e) => return Err(e.into()),
+            }
             db.delete_subtree(&space.space_id, &rel_path)?;
             activity.push(
                 ActivityKind::Delete,
@@ -1034,6 +1577,26 @@ async fn execute_action_detached(
                 &reason,
             )
             .await?;
+            if item.is_dir {
+                // Local file vs remote folder: the file is kept aside, the folder comes down.
+                backend.ensure_dir(&space.local_path, &item.rel_path).await?;
+                db.delete_subtree(&space.space_id, &item.rel_path)?;
+                db.upsert_item(&SyncedItem {
+                    space_id: space.space_id.clone(),
+                    rel_path: item.rel_path,
+                    is_dir: true,
+                    remote_id: item.remote_id,
+                    etag: String::new(),
+                    local_mtime: 0,
+                    local_size: 0,
+                    local_sha1: None,
+                    sync_state: "synced".into(),
+                })?;
+                activity.push(ActivityKind::Conflict, &space.name, rel_copy, 0, reason);
+                return Ok(());
+            }
+            // Local folder vs remote file: the folder was moved aside as a whole.
+            db.delete_subtree(&space.space_id, &item.rel_path)?;
             let (sha1, mtime) = backend
                 .download_item(http, &token, &space.dav_url, &space.local_path, &item)
                 .await?;
@@ -1059,6 +1622,36 @@ async fn execute_action_detached(
     }
 
     Ok(())
+}
+
+/// True when everything under a remote folder is known to the baseline with the same ETag,
+/// i.e. deleting the folder destroys nothing the user has not seen.
+async fn remote_subtree_is_baseline(
+    http: &reqwest::Client,
+    db: &SyncDb,
+    token: &str,
+    space: &SpaceSyncConfig,
+    rel_path: &str,
+) -> Result<bool> {
+    let mut todo = vec![rel_path.to_string()];
+    while let Some(dir) = todo.pop() {
+        let items = match propfind(http, token, &space.dav_url, &dir, 1).await {
+            Ok(v) => v,
+            Err(oc_protocol::ProtocolError::NotFound(_)) => continue,
+            Err(e) => return Err(e.into()),
+        };
+        for it in items.into_iter().filter(|i| i.rel_path != dir) {
+            match db.get_item(&space.space_id, &it.rel_path)? {
+                // Same folder ETag as the baseline: OpenCloud propagates ETags upwards, so
+                // nothing under it changed.
+                Some(b) if it.is_dir && b.is_dir && !b.etag.is_empty() && b.etag == it.etag => {}
+                Some(b) if it.is_dir && b.is_dir => todo.push(it.rel_path),
+                Some(b) if !it.is_dir && !b.is_dir && b.etag == it.etag => {}
+                _ => return Ok(false),
+            }
+        }
+    }
+    Ok(true)
 }
 
 async fn ensure_remote_parents(

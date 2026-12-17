@@ -1,3 +1,4 @@
+use crate::AuthExt;
 use futures_util::StreamExt;
 use serde::Deserialize;
 use tokio::sync::mpsc;
@@ -59,7 +60,9 @@ impl RemoteHint {
 /// Incremental line-buffered SSE wire-format parser (`\n` and `\r\n`, comments, multiline `data:`).
 #[derive(Default)]
 pub struct SseParser {
-    buf: String,
+    /// Raw bytes of the current incomplete line: decoded only once complete, so a UTF-8
+    /// character split across two network chunks is not mangled.
+    buf: Vec<u8>,
     event_type: Option<String>,
     data_lines: Vec<String>,
     last_id: Option<String>,
@@ -67,13 +70,12 @@ pub struct SseParser {
 
 impl SseParser {
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<SseEvent> {
-        let chunk = String::from_utf8_lossy(bytes);
-        self.buf.push_str(&chunk);
+        self.buf.extend_from_slice(bytes);
 
         let mut events = Vec::new();
-        while let Some(pos) = self.buf.find('\n') {
-            let mut line = self.buf[..pos].to_string();
-            self.buf.drain(..=pos);
+        while let Some(pos) = self.buf.iter().position(|b| *b == b'\n') {
+            let raw: Vec<u8> = self.buf.drain(..=pos).collect();
+            let mut line = String::from_utf8_lossy(&raw[..pos]).into_owned();
             if line.ends_with('\r') {
                 line.pop();
             }
@@ -106,14 +108,30 @@ impl SseParser {
 
             match field {
                 "event" => self.event_type = Some(value.to_string()),
-                "data" => self.data_lines.push(value.to_string()),
+                "data" => {
+                    if self.data_lines.len() < 4096
+                        && self.data_lines.iter().map(String::len).sum::<usize>() < MAX_EVENT_BYTES
+                    {
+                        self.data_lines.push(value.to_string());
+                    }
+                }
                 "id" if !value.contains('\0') => self.last_id = Some(value.to_string()),
                 _ => {}
             }
         }
+        // A server never ending its line must not grow the buffer forever.
+        if self.buf.len() > MAX_EVENT_BYTES {
+            self.buf.clear();
+        }
         events
     }
 }
+
+/// A stream silent for that long is considered dead and reconnected.
+const SSE_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Upper bound for one SSE line or event payload kept in memory.
+const MAX_EVENT_BYTES: usize = 1024 * 1024;
 
 /// Connects to OpenCloud's `/ocs/v2.php/apps/notifications/api/v1/notifications/sse` stream
 /// and forwards parsed `RemoteHint`s with automatic token refresh and jittered exponential backoff.
@@ -141,17 +159,28 @@ pub async fn run_sse_loop(
             return;
         }
 
-        let res = stream_once(&http, &sse_url, &tokens, &tx, &status_tx, &cancel).await;
+        let token = match tokens.access_token().await {
+            Ok(t) => t,
+            Err(err) => {
+                tracing::warn!("SSE: no usable token ({err})");
+                String::new()
+            }
+        };
+        let started = std::time::Instant::now();
+        let res = stream_once(&http, &sse_url, &token, &tx, &status_tx, &cancel).await;
         let _ = status_tx.send(false);
 
         match res {
             Ok(()) => {
-                // Clean stream end or cancellation; reset backoff.
-                backoff_ms = 500;
+                // Reset the backoff only after a stream that really lived: a server (or
+                // captive portal) closing at once must not be hammered twice a second.
+                if started.elapsed() > std::time::Duration::from_secs(30) {
+                    backoff_ms = 500;
+                }
             }
             Err(ProtocolError::Unauthorized) => {
                 tracing::warn!("SSE unauthorized (401), refreshing OIDC token");
-                if let Err(err) = tokens.force_refresh().await {
+                if let Err(err) = tokens.refresh_rejected(&token).await {
                     tracing::error!("SSE token refresh failed: {err}");
                 }
             }
@@ -171,19 +200,25 @@ pub async fn run_sse_loop(
 async fn stream_once(
     http: &reqwest::Client,
     sse_url: &str,
-    tokens: &TokenManager,
+    token: &str,
     tx: &mpsc::Sender<RemoteHint>,
     status_tx: &tokio::sync::watch::Sender<bool>,
     cancel: &CancellationToken,
 ) -> Result<()> {
-    let token = tokens.access_token().await?;
-    let resp = http
+    let send = http
         .get(sse_url)
-        .bearer_auth(&token)
+        .oc_auth(token)
         .header("Accept", "text/event-stream")
         .header("Cache-Control", "no-cache")
-        .send()
-        .await?;
+        .timeout(SSE_IDLE_TIMEOUT) // Bounds the connection setup; body reads below.
+        .send();
+    let resp = tokio::select! {
+        _ = cancel.cancelled() => return Ok(()),
+        r = tokio::time::timeout(crate::CONTROL_TIMEOUT, send) => match r {
+            Ok(r) => r?,
+            Err(_) => return Err(ProtocolError::HttpStatus { status: 408, body: "SSE connect timeout".into() }),
+        },
+    };
 
     let status = resp.status().as_u16();
     if status == 401 {
@@ -192,6 +227,15 @@ async fn stream_once(
     if !(200..300).contains(&status) {
         let body = resp.text().await.unwrap_or_default();
         return Err(ProtocolError::HttpStatus { status, body });
+    }
+
+    let is_sse = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.to_ascii_lowercase().starts_with("text/event-stream"));
+    if !is_sse {
+        return Err(ProtocolError::HttpStatus { status, body: "not an event stream".into() });
     }
 
     let _ = status_tx.send(true);
@@ -203,7 +247,11 @@ async fn stream_once(
     loop {
         tokio::select! {
             _ = cancel.cancelled() => return Ok(()),
-            next = stream.next() => {
+            next = tokio::time::timeout(SSE_IDLE_TIMEOUT, stream.next()) => {
+                let Ok(next) = next else {
+                    // Silent for too long: the connection is probably dead, reconnect.
+                    return Err(ProtocolError::HttpStatus { status: 408, body: "SSE idle timeout".into() });
+                };
                 match next {
                     Some(Ok(bytes)) => {
                         for ev in parser.feed(&bytes) {
@@ -239,5 +287,18 @@ mod tests {
         assert_eq!(hint.event_type, "file-touched");
         assert_eq!(hint.space_id.as_deref(), Some("sp1"));
         assert_eq!(hint.item_id.as_deref(), Some("it2"));
+    }
+
+    #[test]
+    fn utf8_character_split_across_chunks_is_kept_and_buffer_is_bounded() {
+        let mut parser = SseParser::default();
+        let msg = "data: {\"name\":\"Été.txt\"}\n\n".as_bytes();
+        let cut = msg.iter().position(|b| *b >= 0x80).unwrap() + 1; // inside 'É'
+        assert!(parser.feed(&msg[..cut]).is_empty());
+        let events = parser.feed(&msg[cut..]);
+        assert_eq!(events[0].data, "{\"name\":\"Été.txt\"}");
+
+        parser.feed(&vec![b'x'; 2 * MAX_EVENT_BYTES]);
+        assert!(parser.buf.len() <= MAX_EVENT_BYTES);
     }
 }

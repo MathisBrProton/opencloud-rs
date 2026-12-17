@@ -11,10 +11,11 @@ use std::time::Duration;
 
 pub use error::{ProtocolError, Result};
 
-static HTTP3_ORIGIN: OnceLock<RwLock<Option<String>>> = OnceLock::new();
+/// HTTP/3 client and the origin it serves, while HTTP/3 is in use.
+static HTTP3: OnceLock<RwLock<Option<(String, reqwest::Client)>>> = OnceLock::new();
 
-fn http3_origin_lock() -> &'static RwLock<Option<String>> {
-    HTTP3_ORIGIN.get_or_init(|| RwLock::new(None))
+fn http3_lock() -> &'static RwLock<Option<(String, reqwest::Client)>> {
+    HTTP3.get_or_init(|| RwLock::new(None))
 }
 
 fn extract_https_origin(raw_url: &str) -> Option<String> {
@@ -29,32 +30,97 @@ fn extract_https_origin(raw_url: &str) -> Option<String> {
     }
 }
 
-/// Records the active HTTP/3 origin (or `None` to disable HTTP/3 dispatch).
-pub fn set_http3_origin(server_url: Option<&str>) {
-    let origin = server_url.and_then(extract_https_origin);
-    if let Ok(mut guard) = http3_origin_lock().write() {
-        *guard = origin;
-    }
+/// True while data requests go over HTTP/3.
+pub fn http3_active() -> bool {
+    http3_lock().read().map(|g| g.is_some()).unwrap_or(false)
 }
 
-/// Sets `Version::HTTP_3` on `req` when `url` matches the active HTTP/3 origin.
-pub fn apply_data_transport(
-    req: reqwest::RequestBuilder,
-    url: &str,
-) -> reqwest::RequestBuilder {
-    let active = http3_origin_lock()
-        .read()
-        .ok()
-        .and_then(|g| g.clone());
-    if let (Some(origin), Some(req_origin)) = (active, extract_https_origin(url)) {
-        if origin == req_origin {
-            return req.version(reqwest::Version::HTTP_3);
+/// Stops using HTTP/3 (e.g. UDP blocked after a network change): every following data request
+/// goes over the regular TCP client. Returns whether HTTP/3 was in use.
+pub fn disable_http3() -> bool {
+    http3_lock().write().map(|mut g| g.take().is_some()).unwrap_or(false)
+}
+
+pub trait AuthExt {
+    fn oc_auth(self, token: &str) -> Self;
+}
+
+impl AuthExt for reqwest::RequestBuilder {
+    fn oc_auth(self, token: &str) -> Self {
+        if token.starts_with("Basic ") {
+            self.header(reqwest::header::AUTHORIZATION, token)
+        } else {
+            self.bearer_auth(token)
         }
     }
-    req
 }
 
-/// Builds a shared HTTP/2-capable reqwest client using pure-Rust TLS and native OS roots.
+/// Longest a bounded request (metadata, upload of one file or chunk) may take.
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
+/// Longest a download may stay without receiving any byte.
+/// Bound for small control requests (OIDC, Graph, capabilities): an identity provider that
+/// never answers must not hold the token refresh lock forever.
+pub const CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// True for a server-provided relative path that stays inside its space: no `.`/`..` or
+/// empty segment, no backslash, drive prefix (`C:`) or NUL. Such a path from a hostile server
+/// could otherwise be joined outside the synced folder. (Other names invalid on Windows are
+/// reported to the user by the sync engine.)
+pub fn is_safe_rel_path(rel: &str) -> bool {
+    !rel.contains(['\\', '\0'])
+        && rel.as_bytes().get(1) != Some(&b':')
+        && rel.split('/').all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+}
+
+/// True when `url` is https, or http on the loopback (local test servers).
+pub fn is_secure_url(url: &str) -> bool {
+    match url::Url::parse(url) {
+        Ok(u) => {
+            u.scheme() == "https"
+                || (u.scheme() == "http"
+                    && matches!(u.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")))
+        }
+        Err(_) => false,
+    }
+}
+
+/// True when both URLs have the same scheme, host and port.
+pub fn same_origin(a: &str, b: &str) -> bool {
+    match (url::Url::parse(a), url::Url::parse(b)) {
+        (Ok(a), Ok(b)) => a.origin() == b.origin(),
+        _ => false,
+    }
+}
+
+pub const STALL_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Bounded request: `apply_streaming_transport` plus a total timeout, so that a dead server
+/// or connection never blocks a sync pass forever.
+pub fn apply_data_transport(req: reqwest::RequestBuilder, url: &str) -> reqwest::RequestBuilder {
+    apply_streaming_transport(req.timeout(REQUEST_TIMEOUT), url)
+}
+
+/// Sends `req` over HTTP/3 when it targets the server HTTP/3 is active for, otherwise
+/// unchanged over the regular (TCP, HTTP/2) client it was built from. No total timeout:
+/// the caller bounds inactivity itself (large downloads).
+pub fn apply_streaming_transport(req: reqwest::RequestBuilder, url: &str) -> reqwest::RequestBuilder {
+    let h3 = http3_lock().read().ok().and_then(|g| {
+        g.as_ref()
+            .filter(|(origin, _)| extract_https_origin(url).as_deref() == Some(origin.as_str()))
+            .map(|(_, client)| client.clone())
+    });
+    let Some(h3) = h3 else { return req };
+    let (tcp, built) = req.build_split();
+    match built {
+        Ok(mut request) => {
+            *request.version_mut() = reqwest::Version::HTTP_3;
+            reqwest::RequestBuilder::from_parts(h3, request)
+        }
+        // Keep the build error: an empty URL fails at `send()` without touching the network.
+        Err(_) => tcp.get(""),
+    }
+}
+
 pub fn build_http_client() -> Result<reqwest::Client> {
     let client = reqwest::Client::builder()
         .user_agent(concat!("opencloud-rs/", env!("CARGO_PKG_VERSION")))
@@ -75,7 +141,6 @@ pub fn build_http3_client() -> Result<reqwest::Client> {
         .http3_prior_knowledge()
         .http3_max_idle_timeout(Duration::from_secs(30))
         .http3_congestion_bbr()
-        .tls_early_data(true)
         .connect_timeout(Duration::from_secs(5))
         .build()?;
     Ok(client)
@@ -105,19 +170,19 @@ async fn probe_http3_with_client(client: &reqwest::Client, server_url: &str) -> 
 /// Returns `(data_client, http3_active)`: uses HTTP/3 QUIC if reachable over UDP 443,
 /// falling back transparently to HTTP/2 otherwise.
 pub async fn build_best_data_client(server_url: &str) -> Result<(reqwest::Client, bool)> {
+    disable_http3();
     if server_url.starts_with("https://") {
         if let Ok(h3) = build_http3_client() {
             if probe_http3_with_client(&h3, server_url).await {
-                set_http3_origin(Some(server_url));
-                return Ok((h3, true));
+                if let (Some(origin), Ok(mut g)) = (extract_https_origin(server_url), http3_lock().write()) {
+                    *g = Some((origin, h3));
+                }
             }
         }
     }
-    set_http3_origin(None);
-    Ok((build_http_client()?, false))
+    Ok((build_http_client()?, http3_active()))
 }
 
-/// Normalizes an OpenCloud server base URL by stripping trailing slashes.
 pub fn normalize_server_url(raw: &str) -> Result<String> {
     let mut parsed = url::Url::parse(raw.trim())?;
     parsed.set_query(None);

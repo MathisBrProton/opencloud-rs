@@ -1,3 +1,4 @@
+use crate::AuthExt;
 use serde::{Deserialize, Serialize};
 
 use crate::{normalize_server_url, ProtocolError, Result};
@@ -143,9 +144,9 @@ pub async fn fetch_capabilities(
     let url = format!("{base}/ocs/v1.php/cloud/capabilities?format=json");
     let mut req = http.get(url);
     if let Some(tok) = bearer_token {
-        req = req.bearer_auth(tok);
+        req = req.oc_auth(tok);
     }
-    let resp = req.send().await?;
+    let resp = req.timeout(crate::CONTROL_TIMEOUT).send().await?;
     let status = resp.status();
     if status.as_u16() == 401 {
         return Err(ProtocolError::Unauthorized);

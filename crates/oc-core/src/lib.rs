@@ -37,3 +37,27 @@ pub enum CoreError {
 }
 
 pub type Result<T> = std::result::Result<T, CoreError>;
+
+impl CoreError {
+    /// Errors that make the rest of the pass pointless: authentication refused, server
+    /// unreachable, local journal broken. Anything else only concerns one item.
+    pub fn is_fatal(&self) -> bool {
+        match self {
+            Self::Protocol(oc_protocol::ProtocolError::Unauthorized) => true,
+            Self::Protocol(oc_protocol::ProtocolError::Network(e)) => e.is_connect(),
+            Self::Sqlite(_) => true,
+            _ => false,
+        }
+    }
+
+    /// Server-side conditions that clear by themselves (busy, locked, still processing).
+    pub fn is_transient(&self) -> bool {
+        match self {
+            Self::Protocol(p) => {
+                p.is_retryable()
+                    || matches!(p, oc_protocol::ProtocolError::HttpStatus { status: 425, .. })
+            }
+            _ => false,
+        }
+    }
+}

@@ -35,7 +35,45 @@ cargo +1.99.1-x86_64-pc-windows-gnu build --release
 
 ## Tests & Qualité
 
+Suite complète (lint, tests unitaires, intégration sur serveur simulé, puis scénarios bout en
+bout sur un vrai serveur OpenCloud jetable) :
+
 ```powershell
-cargo +1.99.1-x86_64-pc-windows-gnu clippy --workspace --all-targets -- -D warnings
-cargo +1.99.1-x86_64-pc-windows-gnu test --workspace
+powershell -NoProfile -ExecutionPolicy Bypass -File testenv/run-tests.ps1
+```
+
+Options : `-Filter office` (scénarios dont le nom contient « office »), `-KeepServer` (laisse le
+serveur tourner pour les relances suivantes).
+
+### Serveur OpenCloud de test
+
+`testenv/opencloud-test.ps1 start|stop|restart|status` lance l'image
+`opencloudeu/opencloud-rolling` dans Docker (distribution WSL `Ubuntu`, autre via
+`OC_TEST_WSL_DISTRO`). Le serveur est prêt en 2 à 3 s sur `https://localhost:9200`, avec un
+certificat auto-signé et toutes ses données en RAM (tmpfs) : chaque démarrage repart de zéro.
+Comptes : `admin` / `admin`, plus les utilisateurs de démonstration (`alan`, `mary`…, mot de
+passe `demo`). L'authentification Basic n'est active que sur ce serveur de test.
+
+### Scénarios bout en bout (`crates/oc-core/tests/e2e_opencloud.rs`)
+
+Chaque scénario crée son propre espace projet, y dépose de fausses données métier (accents,
+`%`, `_`, `#`, fichiers vides, gros fichiers TUS…) et vérifie, via un client WebDAV
+indépendant, que serveur et disque contiennent exactement la même chose, puis que deux passes
+de plus ne font rien. Ils couvrent notamment :
+
+- téléchargement et envoi initiaux, modifications et suppressions des deux côtés ;
+- conflits (copie locale conservée, jamais envoyée), conflits fichier/dossier ;
+- renommages et déplacements : serveur (appliqués localement sans retransfert), locaux hors
+  ligne (MOVE serveur), en direct par le watcher, changement de casse seule ;
+- enregistrement façon Office, modification puis renommage immédiat ;
+- dossier supprimé d'un côté pendant qu'on y ajoute un fichier de l'autre ;
+- garde-fou anti-suppression massive (en direct et hors ligne) ;
+- membre en lecture seule (rien d'abîmé sur le serveur, rien de perdu en local) ;
+- changement serveur pendant un envoi, identité des fichiers après envoi, `.syncignore`
+  modifié en cours de route, notification SSE.
+
+Lancement manuel, serveur démarré :
+
+```powershell
+cargo +1.99.1-x86_64-pc-windows-gnu test -p oc-core --test e2e_opencloud -- --ignored
 ```

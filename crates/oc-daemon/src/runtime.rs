@@ -23,6 +23,11 @@ pub struct DaemonRuntime {
     pub config: RwLock<AppConfig>,
     pub db: SyncDb,
     pub engine: RwLock<Option<Arc<SyncEngine>>>,
+    /// Serializes start/reload/stop: two reloads at once would start two engines.
+    lifecycle: tokio::sync::Mutex<()>,
+    /// The one token manager of the daemon: shared so that refreshes are serialized (a refresh
+    /// token is single-use on rotation).
+    tokens: RwLock<Option<TokenManager>>,
     engine_cancel: RwLock<Option<CancellationToken>>,
     engine_task: RwLock<Option<JoinHandle<()>>>,
     #[cfg(windows)]
@@ -33,6 +38,21 @@ pub struct DaemonRuntime {
 }
 
 impl DaemonRuntime {
+    /// The shared token manager for `server_url`, loaded from the keyring on first use.
+    pub async fn token_manager(&self, server_url: &str) -> Result<TokenManager> {
+        let wanted = oc_protocol::normalize_server_url(server_url)?;
+        if let Some(t) = self.tokens.read().await.as_ref().filter(|t| t.server_url() == wanted) {
+            return Ok(t.clone());
+        }
+        let mut guard = self.tokens.write().await;
+        if let Some(t) = guard.as_ref().filter(|t| t.server_url() == wanted) {
+            return Ok(t.clone());
+        }
+        let t = TokenManager::from_keyring(self.http.clone(), &wanted)?;
+        *guard = Some(t.clone());
+        Ok(t)
+    }
+
     pub fn new(cfg: AppConfig, db: SyncDb) -> Result<Arc<Self>> {
         let http = build_http_client()?;
         let (status_tx, status_rx) = watch::channel(EngineSnapshot::default());
@@ -42,6 +62,8 @@ impl DaemonRuntime {
             config: RwLock::new(cfg),
             db,
             engine: RwLock::new(None),
+            lifecycle: tokio::sync::Mutex::new(()),
+            tokens: RwLock::new(None),
             engine_cancel: RwLock::new(None),
             engine_task: RwLock::new(None),
             #[cfg(windows)]
@@ -53,23 +75,43 @@ impl DaemonRuntime {
     }
 
     pub async fn start_or_reload_engine(self: &Arc<Self>) -> Result<()> {
-        self.stop_engine().await;
+        let _lifecycle = self.lifecycle.lock().await;
+        self.stop_engine_locked().await;
 
         let cfg_path = AppConfig::default_config_path();
         let cfg = AppConfig::load_or_default(&cfg_path)?;
-        *self.config.write().await = cfg.clone();
+        let previous = std::mem::replace(&mut *self.config.write().await, cfg.clone());
+
+        // A space removed from the configuration (or no longer in VFS mode) stops being a
+        // cloud folder in Explorer.
+        #[cfg(windows)]
+        for old in previous.spaces.iter().filter(|o| o.mode == SyncMode::Vfs) {
+            let kept = cfg
+                .spaces
+                .iter()
+                .any(|n| n.mode == SyncMode::Vfs && n.local_path == old.local_path);
+            if !kept {
+                if let Err(err) = oc_vfs_win::unregister_sync_root(&old.local_path) {
+                    tracing::warn!("unregister {} failed: {err}", old.local_path.display());
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = previous;
 
         let Some(account) = &cfg.account else {
             let _ = self.status_tx.send(EngineSnapshot::default());
             return Ok(());
         };
 
-        let tokens = match TokenManager::from_keyring(self.http.clone(), &account.server_url) {
+        *self.tokens.write().await = None; // Account or login may have changed: reload.
+        let tokens = match self.token_manager(&account.server_url).await {
             Ok(t) => t,
             Err(err) => {
                 tracing::warn!("no valid keyring token for {}: {err}", account.server_url);
                 let _ = self.status_tx.send(EngineSnapshot {
-                    last_error: Some("Non connecté (token absent)".into()),
+                    state: oc_core::engine::EngineState::Error,
+                    last_error: Some("Non connecté : reconnectez-vous depuis l'application".into()),
                     ..Default::default()
                 });
                 return Ok(());
@@ -142,6 +184,7 @@ impl DaemonRuntime {
                 );
                 match oc_vfs_win::CfapiSession::connect(
                     root,
+                    sid,
                     handle.clone(),
                     data_http.clone(),
                     tokens.clone(),
@@ -197,6 +240,11 @@ impl DaemonRuntime {
     }
 
     pub async fn stop_engine(&self) {
+        let _lifecycle = self.lifecycle.lock().await;
+        self.stop_engine_locked().await;
+    }
+
+    async fn stop_engine_locked(&self) {
         if let Some(c) = self.engine_cancel.write().await.take() {
             c.cancel();
         }
@@ -227,8 +275,7 @@ impl DaemonRuntime {
             })
             .context("ce fichier ne se trouve pas dans un Space synchronisé")?;
 
-        let tokens = TokenManager::from_keyring(self.http.clone(), &account.server_url)?;
-        let tok = tokens.access_token().await?;
+        let tok = self.token_manager(&account.server_url).await?.access_token().await?;
         let url = create_public_link(
             &self.http,
             &account.server_url,
@@ -254,6 +301,46 @@ fn is_official_opencloud_running() -> bool {
 }
 
 /// Spawns `opencloud-rs-ui.exe` located alongside the current executable.
+/// Held while this process runs a sync engine: two engines on the same folders and journal
+/// (daemon started twice, `sync` command next to the daemon) would race on every file.
+pub struct EngineInstanceGuard {
+    #[cfg(windows)]
+    handle: windows::Win32::Foundation::HANDLE,
+}
+
+impl Drop for EngineInstanceGuard {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        // SAFETY: handle returned by `CreateMutexW`, closed once.
+        unsafe {
+            let _ = windows::Win32::Foundation::CloseHandle(self.handle);
+        }
+    }
+}
+
+/// `None` when another process of this user already runs a sync engine.
+pub fn acquire_engine_instance() -> Option<EngineInstanceGuard> {
+    #[cfg(windows)]
+    {
+        use windows::core::HSTRING;
+        use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+        use windows::Win32::System::Threading::CreateMutexW;
+        let name = HSTRING::from("Local\\OpenCloudRS_SyncEngine");
+        // SAFETY: valid NUL-terminated name; the handle is owned by the returned guard.
+        let handle = unsafe { CreateMutexW(None, false, &name) }.ok()?;
+        let guard = EngineInstanceGuard { handle };
+        // SAFETY: reads the error of the `CreateMutexW` call just above.
+        if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+            return None;
+        }
+        Some(guard)
+    }
+    #[cfg(not(windows))]
+    {
+        Some(EngineInstanceGuard {})
+    }
+}
+
 pub fn spawn_ui_window() {
     let Ok(exe) = std::env::current_exe() else {
         return;

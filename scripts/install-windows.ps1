@@ -18,6 +18,27 @@ foreach ($b in $binaries) {
 }
 
 New-Item -ItemType Directory -Force -Path $installDir | Out-Null
+
+# Arrêter l'application installée avant de remplacer ses fichiers (exécutables verrouillés),
+# d'abord proprement via l'IPC, puis de force si elle ne s'arrête pas.
+$installedCli = Join-Path $installDir "opencloud-rs.exe"
+$running = Get-Process -Name "opencloud-rs-app", "opencloud-rs-ui", "opencloud-rs" -ErrorAction SilentlyContinue |
+    Where-Object { $_.Path -and $_.Path.StartsWith($installDir, [StringComparison]::OrdinalIgnoreCase) }
+if ($running) {
+    if (Test-Path $installedCli) {
+        & $installedCli quit 2>$null | Out-Null
+    }
+    $running | ForEach-Object { $_.WaitForExit(10000) | Out-Null }
+    $running | Where-Object { -not $_.HasExited } | ForEach-Object {
+        Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue
+        $_.WaitForExit(5000) | Out-Null  # Les fichiers restent verrouillés tant qu'il tourne.
+    }
+}
+
+# Restes d'installations précédentes (DLL encore chargées par l'Explorateur à l'époque).
+Get-ChildItem -Path $installDir -Filter "*.old" -ErrorAction SilentlyContinue |
+    Remove-Item -Force -ErrorAction SilentlyContinue
+
 foreach ($b in $binaries) {
     Copy-Item -Force -Path (Join-Path $releaseDir $b) -Destination (Join-Path $installDir $b)
 }
@@ -29,15 +50,19 @@ if (Test-Path $thumbSrc) {
         try {
             Copy-Item -Force -Path $thumbSrc -Destination $thumbDst -ErrorAction Stop
         } catch {
-            $oldThumb = "$thumbDst.old"
-            Remove-Item -Force -ErrorAction SilentlyContinue $oldThumb
-            Rename-Item -Path $thumbDst -NewName "opencloud-rs-thumb.dll.old" -ErrorAction SilentlyContinue
+            # DLL chargée par l'Explorateur : on ne peut que la renommer. Nom unique, car une
+            # ancienne copie .old peut elle-même être encore chargée.
+            $oldName = "opencloud-rs-thumb.{0}.dll.old" -f (Get-Date -Format "yyyyMMddHHmmssfff")
+            Rename-Item -Path $thumbDst -NewName $oldName -ErrorAction Stop
             Copy-Item -Force -Path $thumbSrc -Destination $thumbDst
         }
     } else {
         Copy-Item -Force -Path $thumbSrc -Destination $thumbDst
     }
     & (Join-Path $installDir "opencloud-rs.exe") thumbnails install
+    if ($LASTEXITCODE -ne 0) {
+        throw "Enregistrement du fournisseur de miniatures en échec (code $LASTEXITCODE)."
+    }
 }
 
 $startMenuDir = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs"
@@ -51,7 +76,8 @@ $shortcut.Save()
 
 if ($AddToPath) {
     $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
-    if ($userPath -notlike "*$installDir*") {
+    $entries = @($userPath -split ";" | Where-Object { $_ } | ForEach-Object { $_.TrimEnd("\") })
+    if ($entries -notcontains $installDir.TrimEnd("\")) {
         $newPath = if ([string]::IsNullOrWhiteSpace($userPath)) { $installDir } else { "$userPath;$installDir" }
         [Environment]::SetEnvironmentVariable("Path", $newPath, "User")
         Write-Host "Ajouté au PATH utilisateur : $installDir"

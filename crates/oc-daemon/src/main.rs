@@ -62,6 +62,8 @@ enum Commands {
     Pause,
     /// Resume background synchronization
     Resume,
+    /// Stop the running daemon (e.g. before an update)
+    Quit,
     /// Create and print a public share link for a synced local file
     Share {
         file: PathBuf,
@@ -146,6 +148,10 @@ async fn main() -> Result<()> {
         Commands::Status => cmd_status().await,
         Commands::Pause => cmd_set_paused(true).await,
         Commands::Resume => cmd_set_paused(false).await,
+        Commands::Quit => {
+            let cfg = AppConfig::load_or_default(&AppConfig::default_config_path())?;
+            send_ipc(cfg.ipc_port, &IpcRequest::Quit).await.map(|_| ())
+        }
         Commands::Share { file, copy } => cmd_share(file, copy).await,
         Commands::Autostart { action } => cmd_autostart(action),
         Commands::ContextMenu { action } => cmd_context_menu(action),
@@ -274,6 +280,8 @@ async fn cmd_add_space(space_id: &str, path: PathBuf, mode_str: &str) -> Result<
 }
 
 async fn cmd_sync(once: bool) -> Result<()> {
+    let _instance = oc_daemon::runtime::acquire_engine_instance()
+        .context("OpenCloud RS est déjà en cours d'exécution : quittez-le d'abord (menu de la zone de notification)")?;
     let cfg = AppConfig::load_or_default(&AppConfig::default_config_path())?;
     let account = cfg
         .account
@@ -317,6 +325,8 @@ async fn cmd_sync(once: bool) -> Result<()> {
 }
 
 async fn cmd_daemon() -> Result<()> {
+    let _instance = oc_daemon::runtime::acquire_engine_instance()
+        .context("OpenCloud RS est déjà en cours d'exécution")?;
     let cfg = AppConfig::load_or_default(&AppConfig::default_config_path())?;
     let db = SyncDb::open(&AppConfig::default_db_path())?;
     let runtime = DaemonRuntime::new(cfg.clone(), db)?;
@@ -333,7 +343,7 @@ async fn cmd_daemon() -> Result<()> {
         run_thumbnail_pipe_server(thumb_rt).await;
     });
 
-    tray::spawn_tray_thread(runtime.clone());
+    let tray_handle = tray::spawn_tray_thread(runtime.clone());
 
     let sig_cancel = runtime.app_cancel.clone();
     tokio::spawn(async move {
@@ -343,6 +353,7 @@ async fn cmd_daemon() -> Result<()> {
 
     runtime.app_cancel.cancelled().await;
     runtime.stop_engine().await;
+    tokio::task::spawn_blocking(move || tray::join_tray(tray_handle)).await.ok();
     Ok(())
 }
 
@@ -365,6 +376,7 @@ async fn cmd_status() -> Result<()> {
     );
     println!("  SSE real-time   : {}", report.snapshot.sse_connected);
     println!("  Active transfers: {}", report.snapshot.active_transfers);
+    println!("  Failing items   : {}", report.snapshot.failed_items);
     println!("  Total synced ops: {}", report.snapshot.total_synced_ops);
     println!("  Conflicts       : {}", report.snapshot.conflict_count);
     println!("  Last sync (ms)  : {}", report.snapshot.last_sync_duration_ms);
@@ -392,6 +404,21 @@ async fn cmd_share(file: PathBuf, copy: bool) -> Result<()> {
         .account
         .as_ref()
         .context("no account configured; run `opencloud-rs login <url>` first")?;
+
+    // A running daemon creates the link with its own session: two processes refreshing the
+    // same OIDC token could log each other out. Locally only when it is not running.
+    let req = IpcRequest::CreateShare { local_path: file.to_string_lossy().into_owned() };
+    match send_ipc(cfg.ipc_port, &req).await {
+        Ok(IpcResponse::ShareLink { url }) => {
+            if copy {
+                copy_to_clipboard(&url)?;
+            }
+            println!("{url}");
+            return Ok(());
+        }
+        Ok(IpcResponse::Error { message }) => anyhow::bail!(message),
+        _ => {}
+    }
 
     let abs_file = std::fs::canonicalize(&file)?;
     let (space, rel_path) = cfg

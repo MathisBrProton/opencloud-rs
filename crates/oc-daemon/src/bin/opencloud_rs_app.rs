@@ -4,7 +4,7 @@ use anyhow::Result;
 use oc_core::config::AppConfig;
 use oc_core::db::SyncDb;
 use oc_daemon::ipc::{ping_daemon, run_ipc_server};
-use oc_daemon::runtime::{spawn_ui_window, DaemonRuntime};
+use oc_daemon::runtime::{acquire_engine_instance, spawn_ui_window, DaemonRuntime};
 use oc_daemon::thumb_pipe::run_thumbnail_pipe_server;
 use oc_daemon::tray;
 use tracing_subscriber::EnvFilter;
@@ -29,8 +29,9 @@ async fn async_main() -> Result<()> {
     let cfg = AppConfig::load_or_default(&AppConfig::default_config_path())?;
     let no_auto_ui = std::env::var_os("OC_NO_AUTO_UI").is_some();
 
-    // Single-instance check: if daemon is already running, just open the GUI window and exit.
-    if ping_daemon(cfg.ipc_port).await {
+    // Single instance: if a daemon already runs (or is starting), just open the GUI and exit.
+    let instance = acquire_engine_instance();
+    if instance.is_none() || ping_daemon(cfg.ipc_port).await {
         if !no_auto_ui {
             spawn_ui_window();
         }
@@ -52,7 +53,7 @@ async fn async_main() -> Result<()> {
         run_thumbnail_pipe_server(thumb_rt).await;
     });
 
-    tray::spawn_tray_thread(runtime.clone());
+    let tray_handle = tray::spawn_tray_thread(runtime.clone());
 
     // On first run (not logged in or no space configured), open the onboarding GUI automatically.
     if !no_auto_ui && (cfg.account.is_none() || cfg.spaces.is_empty()) {
@@ -67,5 +68,6 @@ async fn async_main() -> Result<()> {
 
     runtime.app_cancel.cancelled().await;
     runtime.stop_engine().await;
+    tokio::task::spawn_blocking(move || tray::join_tray(tray_handle)).await.ok();
     Ok(())
 }

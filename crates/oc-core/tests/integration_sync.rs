@@ -49,6 +49,10 @@ struct MockServerInner {
     move_count: usize,
     put_count: usize,
     inject_tus_patch_fail_once: bool,
+    fail_get_once: std::collections::HashSet<String>,
+    /// When set, DAV requests must carry this bearer token (401 otherwise).
+    required_token: Option<String>,
+    token_refreshes: usize,
     sse_tx: broadcast::Sender<String>,
 }
 
@@ -135,6 +139,9 @@ impl MockState {
                 move_count: 0,
                 put_count: 0,
                 inject_tus_patch_fail_once: false,
+                fail_get_once: Default::default(),
+                required_token: None,
+                token_refreshes: 0,
                 sse_tx,
             })),
         }
@@ -151,6 +158,7 @@ impl MockState {
             .route("/dav/spaces/{space_id}/", any(dav_root_handler))
             .route("/dav/spaces/{space_id}/{*path}", any(dav_path_handler))
             .route("/tus/{id}", any(tus_upload_handler))
+            .route("/konnect/v1/token", axum::routing::post(token_handler))
             .with_state(state.clone());
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -175,11 +183,37 @@ async fn sse_handler(
     Sse::new(stream).keep_alive(KeepAlive::default())
 }
 
+async fn token_handler(State(state): State<MockState>) -> Response {
+    let mut inner = state.inner.lock().unwrap();
+    inner.token_refreshes += 1;
+    let fresh = format!("fresh-{}", inner.token_refreshes);
+    inner.required_token = Some(fresh.clone());
+    axum::Json(serde_json::json!({
+        "access_token": fresh,
+        "refresh_token": "test-refresh-2",
+        "expires_in": 3600,
+        "token_type": "Bearer",
+    }))
+    .into_response()
+}
+
+fn unauthorized(state: &MockState, headers: &HeaderMap) -> bool {
+    let inner = state.inner.lock().unwrap();
+    let Some(required) = &inner.required_token else { return false };
+    headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .is_none_or(|v| v != format!("Bearer {required}"))
+}
+
 async fn dav_root_handler(
     State(state): State<MockState>,
     method: Method,
     headers: HeaderMap,
 ) -> Response {
+    if unauthorized(&state, &headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
     handle_dav(state, method, String::new(), headers, Bytes::new()).await
 }
 
@@ -190,6 +224,9 @@ async fn dav_path_handler(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    if unauthorized(&state, &headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
     let decoded = percent_encoding::percent_decode_str(&path)
         .decode_utf8_lossy()
         .trim_matches('/')
@@ -268,7 +305,10 @@ async fn handle_dav(
     }
 
     if method == Method::GET {
-        let inner = state.inner.lock().unwrap();
+        let mut inner = state.inner.lock().unwrap();
+        if inner.fail_get_once.remove(&rel_path) {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
         let Some(f) = inner.files.get(&rel_path) else {
             return StatusCode::NOT_FOUND.into_response();
         };
@@ -533,10 +573,69 @@ async fn test_bidirectional_sync_integrity() {
         b"hello from windows"
     );
 
-    // Second sync must skip unchanged in 1 PROPFIND!
+    // Second sync re-walks what our own upload changed (the root ETag is never re-read
+    // after a pass, so changes made by others meanwhile cannot be hidden), with no work to do.
     let stats2 = engine.sync_all_once(false).await.unwrap();
-    assert!(stats2[0].skipped_unchanged);
-    assert_eq!(stats2[0].propfind_requests, 1);
+    assert_eq!(stats2[0].actions_executed, 0);
+
+    // Third sync must skip unchanged in 1 PROPFIND!
+    let stats3 = engine.sync_all_once(false).await.unwrap();
+    assert!(stats3[0].skipped_unchanged);
+    assert_eq!(stats3[0].propfind_requests, 1);
+}
+
+#[tokio::test]
+async fn test_remote_change_during_local_upload_is_not_hidden() {
+    let (mock, url) = MockState::start().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let engine = make_engine(&url, tmp.path(), 10_000_000);
+    engine.sync_all_once(false).await.unwrap();
+
+    // Someone adds a file on the server, then we upload through the watcher fast path
+    // before any remote pass ran.
+    mock.inner.lock().unwrap().put_file("from-web.txt", b"web".to_vec());
+    std::fs::write(tmp.path().join("mine.txt"), b"mine").unwrap();
+    let space = engine.config.spaces[0].clone();
+    engine
+        .handle_local_events(
+            &space,
+            vec![oc_core::watcher::SettledEvent {
+                rel_path: "mine.txt".into(),
+                kind: oc_core::watcher::CoalescedKind::Upsert,
+            }],
+        )
+        .await
+        .unwrap();
+
+    engine.sync_all_once(false).await.unwrap();
+    assert_eq!(std::fs::read(tmp.path().join("from-web.txt")).unwrap(), b"web");
+}
+
+#[tokio::test]
+async fn test_failing_file_does_not_block_others_and_is_retried() {
+    let (mock, url) = MockState::start().await;
+    {
+        let mut inner = mock.inner.lock().unwrap();
+        inner.mkdir("New");
+        inner.put_file("New/a.txt", b"a".to_vec());
+        inner.put_file("New/b.txt", b"b".to_vec());
+    }
+    mock.inner.lock().unwrap().fail_get_once.insert("New/b.txt".into());
+    let tmp = tempfile::tempdir().unwrap();
+    let engine = make_engine(&url, tmp.path(), 10_000_000);
+    let stats = engine.sync_all_once(false).await.unwrap();
+    assert_eq!(stats[0].failed, 1);
+    // The failure did not stop the rest of the pass.
+    assert_eq!(std::fs::read(tmp.path().join("New").join("a.txt")).unwrap(), b"a");
+    assert!(engine.subscribe_status().borrow().last_error.is_some());
+
+    // The server error is gone: the next pass must still fetch the missing file.
+    let stats = engine.sync_all_once(false).await.unwrap();
+    assert_eq!(stats[0].failed, 0);
+    assert_eq!(std::fs::read(tmp.path().join("New").join("b.txt")).unwrap(), b"b");
+    let snap = engine.subscribe_status().borrow().clone();
+    assert_eq!(snap.failed_items, 0);
+    assert!(snap.last_error.is_none());
 }
 
 #[tokio::test]
@@ -752,6 +851,10 @@ async fn test_local_rename_and_folder_move_uses_webdav_move() {
     std::fs::write(tmp.path().join("FolderA/sub.txt"), b"nested payload").unwrap();
 
     let engine = Arc::new(make_engine(&url, tmp.path(), 10_000_000));
+    // Converge before the daemon loop starts, so the renames below are seen by the watcher
+    // and not by a full pass still running (a full pass has no rename detection).
+    engine.sync_all_once(false).await.unwrap();
+    engine.sync_all_once(false).await.unwrap();
     let cancel = CancellationToken::new();
     let eng_run = engine.clone();
     let c2 = cancel.clone();
@@ -773,6 +876,17 @@ async fn test_local_rename_and_folder_move_uses_webdav_move() {
     })
     .await
     .expect("initial upload timed out");
+
+    // Wait until the daemon loop is up (initial pass done, SSE and watchers started) and its
+    // immediate first poll tick is over, so the renames go through the watcher.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !engine.subscribe_status().borrow().sse_connected {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("daemon loop did not start");
+    tokio::time::sleep(Duration::from_millis(200)).await;
 
     {
         let mut inner = mock.inner.lock().unwrap();
@@ -844,4 +958,216 @@ async fn test_bench_nested_small_files_upload() {
     );
     assert_eq!(file_count, 500);
     assert!(mkcols <= 15, "expected <= 15 MKCOLs after deduplication, got {mkcols}");
+}
+
+impl MockServerInner {
+    /// Server-side rename of `from` (and its subtree) to `to`, keeping ids and file etags.
+    fn rename_tree(&mut self, from: &str, to: &str) {
+        let prefix = format!("{from}/");
+        let keys: Vec<String> = self
+            .files
+            .keys()
+            .filter(|k| k.as_str() == from || k.starts_with(&prefix))
+            .cloned()
+            .collect();
+        for k in keys {
+            let f = self.files.remove(&k).unwrap();
+            let new_key = format!("{to}{}", &k[from.len()..]);
+            self.files.insert(new_key, f);
+        }
+        self.bump_ancestors(to);
+    }
+}
+
+fn local_names(dir: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| !n.starts_with(".oc-rs"))
+        .collect();
+    names.sort();
+    names
+}
+
+#[tokio::test]
+async fn test_remote_case_only_rename_keeps_files_everywhere() {
+    if !oc_core::planner::CASE_INSENSITIVE_FS {
+        return;
+    }
+    let (mock, url) = MockState::start().await;
+    {
+        let mut inner = mock.inner.lock().unwrap();
+        inner.put_file("Report.pdf", b"report".to_vec());
+        inner.mkdir("Docs");
+        inner.put_file("Docs/A.txt", b"aaa".to_vec());
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let engine = make_engine(&url, tmp.path(), 10_000_000);
+    engine.sync_all_once(false).await.unwrap();
+    assert_eq!(local_names(tmp.path()), ["Docs", "Report.pdf"]);
+
+    {
+        let mut inner = mock.inner.lock().unwrap();
+        inner.rename_tree("Report.pdf", "report.pdf");
+        inner.rename_tree("Docs", "docs");
+        inner.rename_tree("docs/A.txt", "docs/a.txt");
+    }
+    // Several passes: the first renames locally, later ones must stay stable.
+    for _ in 0..3 {
+        engine.sync_all_once(false).await.unwrap();
+    }
+
+    assert_eq!(local_names(tmp.path()), ["docs", "report.pdf"]);
+    assert_eq!(local_names(&tmp.path().join("docs")), ["a.txt"]);
+    assert_eq!(std::fs::read(tmp.path().join("report.pdf")).unwrap(), b"report");
+    assert_eq!(std::fs::read(tmp.path().join("docs").join("a.txt")).unwrap(), b"aaa");
+    let inner = mock.inner.lock().unwrap();
+    assert_eq!(inner.files.get("report.pdf").unwrap().data, b"report");
+    assert_eq!(inner.files.get("docs/a.txt").unwrap().data, b"aaa");
+    assert!(!inner.files.contains_key("Report.pdf"));
+}
+
+#[tokio::test]
+async fn test_local_case_only_rename_offline_moves_on_server() {
+    if !oc_core::planner::CASE_INSENSITIVE_FS {
+        return;
+    }
+    let (mock, url) = MockState::start().await;
+    {
+        let mut inner = mock.inner.lock().unwrap();
+        inner.put_file("Report.pdf", b"report".to_vec());
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let engine = make_engine(&url, tmp.path(), 10_000_000);
+    engine.sync_all_once(false).await.unwrap();
+    let id_before = mock.inner.lock().unwrap().files.get("Report.pdf").unwrap().id.clone();
+
+    // Renamed while the client is not running (no watcher event).
+    std::fs::rename(tmp.path().join("Report.pdf"), tmp.path().join("report.pdf")).unwrap();
+    for _ in 0..3 {
+        engine.sync_all_once(false).await.unwrap();
+    }
+
+    let inner = mock.inner.lock().unwrap();
+    assert!(!inner.files.contains_key("Report.pdf"));
+    let moved = inner.files.get("report.pdf").expect("renamed file missing on server");
+    assert_eq!(moved.data, b"report");
+    assert_eq!(moved.id, id_before, "must be a MOVE (same file id), not delete + upload");
+    drop(inner);
+    assert_eq!(local_names(tmp.path()), ["report.pdf"]);
+}
+
+#[tokio::test]
+async fn test_names_invalid_on_windows_are_reported_not_blocking() {
+    if !cfg!(windows) {
+        return;
+    }
+    let (mock, url) = MockState::start().await;
+    {
+        let mut inner = mock.inner.lock().unwrap();
+        inner.put_file("ok.txt", b"ok".to_vec());
+        inner.put_file("bad:name.txt", b"x".to_vec());
+        inner.mkdir("dir?");
+        inner.put_file("dir?/inside.txt", b"y".to_vec());
+        inner.put_file("CON.txt", b"z".to_vec());
+        inner.put_file("trailing.", b"w".to_vec());
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let engine = make_engine(&url, tmp.path(), 10_000_000);
+    for _ in 0..3 {
+        let stats = engine.sync_all_once(false).await.unwrap();
+        assert_eq!(stats[0].failed, 0, "invalid names must not be retried as failures");
+    }
+    assert_eq!(std::fs::read(tmp.path().join("ok.txt")).unwrap(), b"ok");
+    let snap = engine.subscribe_status().borrow().clone();
+    assert_eq!(snap.failed_items, 4, "each unusable name reported once (dir? covers its child)");
+
+    // Renamed to a valid name on the server: synced, and the issue disappears.
+    {
+        let mut inner = mock.inner.lock().unwrap();
+        let f = inner.files.remove("bad:name.txt").unwrap();
+        inner.files.insert("good name.txt".into(), f);
+        inner.bump_ancestors("good name.txt");
+    }
+    engine.sync_all_once(false).await.unwrap();
+    assert_eq!(std::fs::read(tmp.path().join("good name.txt")).unwrap(), b"x");
+    assert_eq!(engine.subscribe_status().borrow().failed_items, 3);
+}
+
+/// A local folder that cannot be read must not be taken for deleted (no remote deletion).
+#[cfg(windows)]
+#[tokio::test]
+async fn test_unreadable_local_folder_is_never_deleted_remotely() {
+    let (mock, url) = MockState::start().await;
+    {
+        let mut inner = mock.inner.lock().unwrap();
+        inner.mkdir("Prive");
+        inner.put_file("Prive/secret.txt", b"s".to_vec());
+        inner.put_file("libre.txt", b"l".to_vec());
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let engine = make_engine(&url, tmp.path(), 10_000_000);
+    engine.sync_all_once(false).await.unwrap();
+
+    let dir = tmp.path().join("Prive");
+    let icacls = |args: &[&str]| {
+        let st = std::process::Command::new("icacls").arg(&dir).args(args).output().unwrap();
+        assert!(st.status.success(), "{}", String::from_utf8_lossy(&st.stdout));
+    };
+    icacls(&["/deny", "*S-1-1-0:(RD)"]); // Everyone: no listing
+    let res = engine.sync_all_once(true).await;
+    icacls(&["/remove:d", "*S-1-1-0"]);
+    res.unwrap();
+
+    let inner = mock.inner.lock().unwrap();
+    assert!(inner.files.contains_key("Prive/secret.txt"), "remote copy must survive");
+    drop(inner);
+    assert!(engine.subscribe_status().borrow().failed_items >= 1, "the problem must be visible");
+}
+
+/// A token revoked by the server (401) although not expired is refreshed and the pass retried.
+#[tokio::test]
+async fn test_revoked_token_is_refreshed_and_pass_retried() {
+    let (mock, url) = MockState::start().await;
+    mock.inner.lock().unwrap().put_file("a.txt", b"a".to_vec());
+    let tmp = tempfile::tempdir().unwrap();
+    let engine = make_engine(&url, tmp.path(), 10_000_000);
+    engine.sync_all_once(false).await.unwrap();
+
+    {
+        let mut inner = mock.inner.lock().unwrap();
+        inner.required_token = Some("only-a-refreshed-token-works".into());
+        inner.put_file("b.txt", b"b".to_vec());
+    }
+    let stats = engine.sync_all_once(false).await.unwrap();
+    assert_eq!(stats[0].failed, 0);
+    assert_eq!(std::fs::read(tmp.path().join("b.txt")).unwrap(), b"b");
+    assert_eq!(mock.inner.lock().unwrap().token_refreshes, 1);
+}
+
+/// A failed upload whose file is then deleted must not leave a retry pending forever.
+#[tokio::test]
+async fn test_obsolete_failure_does_not_keep_retrying() {
+    let (_mock, url) = MockState::start().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let engine = make_engine(&url, tmp.path(), 10_000_000);
+    engine.sync_all_once(false).await.unwrap();
+
+    // Make the upload fail: an unreadable file (opened exclusively) on Windows.
+    let p = tmp.path().join("verrouille.txt");
+    std::fs::write(&p, b"x").unwrap();
+    #[cfg(windows)]
+    let lock = {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new().read(true).share_mode(0).open(&p).unwrap()
+    };
+    #[cfg(not(windows))]
+    return;
+    let stats = engine.sync_all_once(false).await.unwrap();
+    assert_eq!(stats[0].failed, 1);
+    drop(lock);
+    std::fs::remove_file(&p).unwrap();
+
+    engine.sync_all_once(false).await.unwrap();
+    assert_eq!(engine.subscribe_status().borrow().failed_items, 0);
 }

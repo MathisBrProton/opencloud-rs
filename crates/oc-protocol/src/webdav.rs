@@ -1,3 +1,4 @@
+use crate::AuthExt;
 use std::path::Path;
 
 use futures_util::StreamExt;
@@ -95,7 +96,12 @@ pub async fn sha1_file(path: &Path) -> Result<String> {
 /// Parses an OpenCloud/WebDAV `multistatus` XML response into `DavItem` entries.
 pub fn parse_propfind_xml(base_dav_url: &str, xml_text: &str) -> Result<Vec<DavItem>> {
     let base_path = url::Url::parse(base_dav_url)
-        .map(|u| u.path().trim_matches('/').to_string())
+        .map(|u| {
+            percent_encoding::percent_decode_str(u.path())
+                .decode_utf8_lossy()
+                .trim_matches('/')
+                .to_string()
+        })
         .unwrap_or_default();
 
     let doc = roxmltree::Document::parse(xml_text)?;
@@ -129,8 +135,12 @@ pub fn parse_propfind_xml(base_dav_url: &str, xml_text: &str) -> Result<Vec<DavI
         } else if let Some(rest) = decoded_path.strip_prefix(&(base_path.clone() + "/")) {
             rest.trim_matches('/').to_string()
         } else {
-            decoded_path
+            continue; // Not under the requested folder: ignored.
         };
+        if !rel_path.is_empty() && !crate::is_safe_rel_path(&rel_path) {
+            tracing::warn!("unsafe path from server ignored: {rel_path:?}");
+            continue;
+        }
 
         // Pick the 200 OK propstat if multiple exist, otherwise the first propstat.
         let propstat = response
@@ -141,11 +151,6 @@ pub fn parse_propfind_xml(base_dav_url: &str, xml_text: &str) -> Result<Vec<DavI
                     .find(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case("status"))
                     .and_then(|n| n.text())
                     .is_some_and(|s| s.contains("200"))
-            })
-            .or_else(|| {
-                response
-                    .children()
-                    .find(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case("propstat"))
             });
 
         let Some(propstat) = propstat else {
@@ -191,9 +196,9 @@ pub fn parse_propfind_xml(base_dav_url: &str, xml_text: &str) -> Result<Vec<DavI
 
         let sha1 = prop
             .descendants()
-            .find(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case("checksum"))
-            .and_then(|n| n.text())
-            .and_then(extract_sha1_from_checksums);
+            .filter(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case("checksum"))
+            .filter_map(|n| n.text())
+            .find_map(extract_sha1_from_checksums);
 
         items.push(DavItem {
             rel_path,
@@ -238,7 +243,7 @@ pub async fn propfind(
     let method = reqwest::Method::from_bytes(b"PROPFIND").expect("valid PROPFIND method");
     let req = crate::apply_data_transport(
         http.request(method, &url)
-            .bearer_auth(bearer_token)
+            .oc_auth(bearer_token)
             .header("Depth", depth.to_string())
             .header("Content-Type", "application/xml; charset=utf-8")
             .body(PROPFIND_BODY),
@@ -265,6 +270,13 @@ pub async fn propfind(
 }
 
 /// Streams a WebDAV `GET` (or byte-range `GET`) directly into `writer` without buffering the whole file in RAM.
+fn stalled(url: &str) -> ProtocolError {
+    ProtocolError::HttpStatus {
+        status: 408,
+        body: format!("no data received for {}s: {url}", crate::STALL_TIMEOUT.as_secs()),
+    }
+}
+
 pub async fn download_to_writer<W: AsyncWrite + Unpin>(
     http: &reqwest::Client,
     bearer_token: &str,
@@ -274,12 +286,14 @@ pub async fn download_to_writer<W: AsyncWrite + Unpin>(
     range: Option<(u64, u64)>,
 ) -> Result<(u64, Option<String>)> {
     let url = encode_dav_path(space_dav_url, rel_path);
-    let mut req = crate::apply_data_transport(http.get(&url).bearer_auth(bearer_token), &url);
+    let mut req = http.get(&url).oc_auth(bearer_token);
     if let Some((start, end_inclusive)) = range {
         req = req.header("Range", format!("bytes={start}-{end_inclusive}"));
     }
 
-    let resp = req.send().await?;
+    let resp = tokio::time::timeout(crate::REQUEST_TIMEOUT, crate::apply_streaming_transport(req, &url).send())
+        .await
+        .map_err(|_| stalled(&url))??;
     let status = resp.status();
     if status.as_u16() == 401 {
         return Err(ProtocolError::Unauthorized);
@@ -295,24 +309,62 @@ pub async fn download_to_writer<W: AsyncWrite + Unpin>(
         });
     }
 
+    // A server/proxy that ignores `Range` answers 200 with the whole file: writing it at a
+    // non-zero offset would corrupt the data.
+    if let Some((start, _)) = range {
+        if start > 0 && status.as_u16() != 206 {
+            return Err(ProtocolError::HttpStatus {
+                status: status.as_u16(),
+                body: "Range request not honored (expected 206 Partial Content)".into(),
+            });
+        }
+    }
+
     let etag = resp
         .headers()
         .get("etag")
         .and_then(|v| v.to_str().ok())
         .map(normalize_etag);
 
+    // Never more than the requested range (a 200 from offset 0 carries the whole file).
+    let limit = range.map(|(s, e)| e.saturating_sub(s) + 1).unwrap_or(u64::MAX);
     let mut stream = resp.bytes_stream();
     let mut written: u64 = 0;
-    while let Some(chunk) = stream.next().await {
+    while written < limit {
+        let Some(chunk) = tokio::time::timeout(crate::STALL_TIMEOUT, stream.next())
+            .await
+            .map_err(|_| stalled(&url))?
+        else {
+            break;
+        };
         let bytes = chunk?;
-        writer.write_all(&bytes).await?;
-        written += bytes.len() as u64;
+        let take = (bytes.len() as u64).min(limit - written) as usize;
+        writer.write_all(&bytes[..take]).await?;
+        written += take as u64;
     }
     writer.flush().await?;
     Ok((written, etag))
 }
 
-/// Uploads a local file via streaming WebDAV `PUT`, returning the new normalized ETag if provided.
+/// What the server tells about a stored file after an upload.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Uploaded {
+    pub etag: Option<String>,
+    pub file_id: Option<String>,
+}
+
+impl Uploaded {
+    pub fn from_headers(headers: &reqwest::header::HeaderMap) -> Self {
+        let get = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+        Uploaded {
+            etag: get("oc-etag").or_else(|| get("etag")).map(normalize_etag).filter(|e| !e.is_empty()),
+            file_id: get("oc-fileid").map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+        }
+    }
+}
+
+/// Uploads a local file via streaming WebDAV `PUT`; `if_match_etag` makes it fail with 412
+/// when the server holds another version.
 #[allow(clippy::too_many_arguments)]
 pub async fn upload_put(
     http: &reqwest::Client,
@@ -323,7 +375,7 @@ pub async fn upload_put(
     mtime_unix: i64,
     sha1_hex: Option<&str>,
     if_match_etag: Option<&str>,
-) -> Result<Option<String>> {
+) -> Result<Uploaded> {
     let url = encode_dav_path(space_dav_url, rel_path);
     let file = tokio::fs::File::open(local_path).await?;
     let len = file.metadata().await?.len();
@@ -332,7 +384,7 @@ pub async fn upload_put(
 
     let mut req = http
         .put(&url)
-        .bearer_auth(bearer_token)
+        .oc_auth(bearer_token)
         .header("Content-Length", len.to_string())
         .header("X-OC-Mtime", mtime_unix.to_string());
 
@@ -347,16 +399,11 @@ pub async fn upload_put(
 
     let resp = crate::apply_data_transport(req.body(body), &url).send().await?;
     let status = resp.status();
-    let resp_etag = resp
-        .headers()
-        .get("etag")
-        .or_else(|| resp.headers().get("oc-etag"))
-        .and_then(|v| v.to_str().ok())
-        .map(normalize_etag);
+    let uploaded = Uploaded::from_headers(resp.headers());
 
     match status.as_u16() {
         401 => Err(ProtocolError::Unauthorized),
-        412 => Err(ProtocolError::PreconditionFailed { etag: resp_etag }),
+        412 => Err(ProtocolError::PreconditionFailed { etag: uploaded.etag }),
         423 => Err(ProtocolError::Locked),
         429 => {
             let retry = resp
@@ -368,7 +415,7 @@ pub async fn upload_put(
                 retry_after_secs: retry,
             })
         }
-        code if (200..300).contains(&code) => Ok(resp_etag),
+        code if (200..300).contains(&code) => Ok(uploaded),
         code => {
             let body = resp.text().await.unwrap_or_default();
             Err(ProtocolError::HttpStatus { status: code, body })
@@ -386,7 +433,7 @@ pub async fn mkcol(
     let url = encode_dav_path(space_dav_url, rel_path);
     let method = reqwest::Method::from_bytes(b"MKCOL").expect("valid MKCOL method");
     let resp = crate::apply_data_transport(
-        http.request(method, &url).bearer_auth(bearer_token),
+        http.request(method, &url).oc_auth(bearer_token),
         &url,
     )
     .send()
@@ -411,13 +458,15 @@ pub async fn delete(
     rel_path: &str,
 ) -> Result<()> {
     let url = encode_dav_path(space_dav_url, rel_path);
-    let resp = crate::apply_data_transport(http.delete(&url).bearer_auth(bearer_token), &url)
+    let resp = crate::apply_data_transport(http.delete(&url).oc_auth(bearer_token), &url)
         .send()
         .await?;
     let status = resp.status().as_u16();
     match status {
-        200..=299 | 404 => Ok(()),
+        // 207 Multi-Status: part of a folder could not be deleted.
+        200..=206 | 208..=299 | 404 => Ok(()),
         401 => Err(ProtocolError::Unauthorized),
+        412 => Err(ProtocolError::PreconditionFailed { etag: None }),
         423 => Err(ProtocolError::Locked),
         _ => {
             let body = resp.text().await.unwrap_or_default();
@@ -440,7 +489,7 @@ pub async fn move_item(
     let method = reqwest::Method::from_bytes(b"MOVE").expect("valid MOVE method");
     let resp = crate::apply_data_transport(
         http.request(method, &from_url)
-            .bearer_auth(bearer_token)
+            .oc_auth(bearer_token)
             .header("Destination", to_url)
             .header("Overwrite", if overwrite { "T" } else { "F" }),
         &from_url,
@@ -449,7 +498,8 @@ pub async fn move_item(
     .await?;
     let status = resp.status().as_u16();
     match status {
-        200..=299 => Ok(()),
+        // 207 Multi-Status: part of a folder could not be moved.
+        200..=206 | 208..=299 => Ok(()),
         401 => Err(ProtocolError::Unauthorized),
         404 => Err(ProtocolError::NotFound(from_url)),
         412 => Err(ProtocolError::PreconditionFailed { etag: None }),
@@ -521,7 +571,7 @@ pub async fn fetch_thumbnail(
 
     let mut last_err = ProtocolError::NotFound(dav_url);
     for url in candidates {
-        let resp = match crate::apply_data_transport(http.get(&url).bearer_auth(bearer_token), &url)
+        let resp = match crate::apply_data_transport(http.get(&url).oc_auth(bearer_token), &url)
             .send()
             .await
         {
@@ -541,9 +591,22 @@ pub async fn fetch_thumbnail(
                 .get("content-type")
                 .and_then(|v| v.to_str().ok())
                 .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("image/"));
-            let bytes = resp.bytes().await?;
-            if (1..=4_000_000).contains(&bytes.len()) && (is_image_ct || looks_like_image(&bytes)) {
-                return Ok(bytes.to_vec());
+            // Bounded read: a wrong or hostile answer must not fill the memory.
+            const MAX_THUMB: usize = 4_000_000;
+            let mut bytes = Vec::new();
+            let mut too_big = resp.content_length().is_some_and(|n| n > MAX_THUMB as u64);
+            let mut stream = resp.bytes_stream();
+            while !too_big {
+                match stream.next().await {
+                    Some(chunk) => {
+                        bytes.extend_from_slice(&chunk?);
+                        too_big = bytes.len() > MAX_THUMB;
+                    }
+                    None => break,
+                }
+            }
+            if !too_big && !bytes.is_empty() && (is_image_ct || looks_like_image(&bytes)) {
+                return Ok(bytes);
             }
             last_err = ProtocolError::HttpStatus {
                 status: 415,
@@ -636,6 +699,29 @@ mod tests {
             items[1].sha1.as_deref(),
             Some("2aae6c35c94fcfb415dbe95f408b9ce91ee846ed")
         );
+    }
+
+    #[test]
+    fn propfind_paths_escaping_the_space_are_ignored() {
+        let base = "https://oc.example/dav/spaces/abc$123";
+        let resp = |href: &str| {
+            format!(
+                r#"<D:response><D:href>{href}</D:href><D:propstat><D:prop><D:getetag>"e"</D:getetag>
+                <D:resourcetype/></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"#
+            )
+        };
+        let xml = format!(
+            r#"<D:multistatus xmlns:D="DAV:">{}{}{}{}{}"#,
+            resp("/dav/spaces/abc$123/ok.txt"),
+            resp("/dav/spaces/abc$123/../../Windows/evil.dll"),
+            resp("/dav/spaces/abc$123/a/%2E%2E/b.txt"),
+            resp("/dav/spaces/other/stolen.txt"),
+            resp("/dav/spaces/abc$123/dir%5C..%5Cx.txt"),
+        ) + &resp("/dav/spaces/abc$123/C:/Windows/x.txt");
+        let xml = xml + "</D:multistatus>";
+        let items = parse_propfind_xml(base, &xml).unwrap();
+        let paths: Vec<_> = items.iter().map(|i| i.rel_path.as_str()).collect();
+        assert_eq!(paths, vec!["ok.txt"]);
     }
 
     #[test]

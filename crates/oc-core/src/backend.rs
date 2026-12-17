@@ -158,7 +158,10 @@ impl SyncBackend for LocalSyncBackend {
 
     async fn local_meta(&self, root: &Path, rel_path: &str) -> Result<Option<LocalMeta>> {
         let target = Self::resolve(root, rel_path);
-        let meta = match tokio::fs::metadata(&target).await {
+        // Links and junctions are not followed (same rule as the full scan): their target
+        // lies outside the synced folder.
+        let meta = match tokio::fs::symlink_metadata(&target).await {
+            Ok(m) if m.file_type().is_symlink() => return Ok(None),
             Ok(m) => m,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e.into()),

@@ -1,3 +1,4 @@
+use crate::AuthExt;
 use serde::{Deserialize, Serialize};
 
 use crate::{normalize_server_url, ProtocolError, Result};
@@ -74,7 +75,12 @@ pub async fn list_spaces(
 ) -> Result<Vec<SpaceInfo>> {
     let base = normalize_server_url(server_url)?;
     let url = format!("{base}/graph/v1.0/me/drives");
-    let resp = http.get(url).bearer_auth(bearer_token).send().await?;
+    let resp = http
+        .get(url)
+        .oc_auth(bearer_token)
+        .timeout(crate::CONTROL_TIMEOUT)
+        .send()
+        .await?;
     let status = resp.status();
     if status.as_u16() == 401 {
         return Err(ProtocolError::Unauthorized);
@@ -119,7 +125,7 @@ pub async fn create_public_link(
 
     let resp = http
         .post(url)
-        .bearer_auth(bearer_token)
+        .oc_auth(bearer_token)
         .header("OCS-APIRequest", "true")
         .form(&[
             ("path", full_path.as_str()),
@@ -127,6 +133,7 @@ pub async fn create_public_link(
             ("shareType", "3"),
             ("permissions", "1"),
         ])
+        .timeout(crate::CONTROL_TIMEOUT)
         .send()
         .await?;
 

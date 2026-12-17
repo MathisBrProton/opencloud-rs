@@ -22,7 +22,7 @@ pub enum ProtocolError {
     HttpStatus { status: u16, body: String },
 
     #[error("network error: {0}")]
-    Network(#[from] reqwest::Error),
+    Network(reqwest::Error),
 
     #[error("xml parse error: {0}")]
     Xml(#[from] roxmltree::Error),
@@ -56,5 +56,17 @@ impl ProtocolError {
             Self::HttpStatus { status, .. } => *status >= 500 || *status == 408,
             _ => false,
         }
+    }
+}
+
+impl From<reqwest::Error> for ProtocolError {
+    fn from(e: reqwest::Error) -> Self {
+        // A connection that cannot be set up or stalls while HTTP/3 is in use (UDP blocked on
+        // a new network...): every later request goes back to TCP, whoever made it (sync
+        // pass, file opened from the Explorer, thumbnail).
+        if (e.is_connect() || e.is_timeout()) && crate::disable_http3() {
+            tracing::warn!("HTTP/3 transport failed ({e}): falling back to HTTP/2 over TCP");
+        }
+        ProtocolError::Network(e)
     }
 }

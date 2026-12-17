@@ -14,14 +14,12 @@ path = "src/bin/opencloud_rs_app.rs"
 
 [dependencies]
 anyhow.workspace = true
-chrono.workspace = true
 clap.workspace = true
 hex.workspace = true
 oc-core = { path = "../oc-core" }
 oc-protocol = { path = "../oc-protocol" }
 oc-vfs-win = { path = "../oc-vfs-win" }
 reqwest.workspace = true
-serde.workspace = true
 serde_json.workspace = true
 sha1.workspace = true
 tokio.workspace = true

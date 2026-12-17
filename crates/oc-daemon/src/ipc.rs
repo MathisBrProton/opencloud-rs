@@ -1,14 +1,24 @@
 use std::sync::Arc;
 
-use oc_core::engine::EngineSnapshot;
-use oc_core::ipc_types::{DaemonStatusReport, IpcRequest, IpcResponse};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use oc_core::ipc_types::{
+    create_ipc_secret, secret_matches, send_request, DaemonStatusReport, IpcRequest, IpcResponse,
+    IPC_TIMEOUT,
+};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 
 use crate::runtime::DaemonRuntime;
 
-/// Starts a lightweight localhost-only JSON-lines IPC server for `opencloud-rs` CLI and `opencloud-rs-ui`.
+/// Starts the localhost-only JSON-lines IPC server for the `opencloud-rs` CLI and the UI.
+/// Every request must start with the per-run secret (see `ipc_secret_path`).
 pub async fn run_ipc_server(port: u16, runtime: Arc<DaemonRuntime>) {
+    let secret = match create_ipc_secret() {
+        Ok(s) => Arc::new(s),
+        Err(err) => {
+            tracing::error!("could not create the IPC secret: {err}");
+            return;
+        }
+    };
     let addr = format!("127.0.0.1:{port}");
     let listener = match TcpListener::bind(&addr).await {
         Ok(l) => l,
@@ -19,33 +29,61 @@ pub async fn run_ipc_server(port: u16, runtime: Arc<DaemonRuntime>) {
     };
     tracing::debug!("IPC listening on {addr}");
 
+    // Bounded number of clients served at once: a local process opening connections in a
+    // loop must not exhaust the daemon.
+    let slots = Arc::new(tokio::sync::Semaphore::new(16));
     loop {
         tokio::select! {
             _ = runtime.app_cancel.cancelled() => return,
             accept_res = listener.accept() => {
-                let Ok((mut stream, _)) = accept_res else {
+                let Ok((stream, _)) = accept_res else {
                     continue;
                 };
+                let Ok(slot) = slots.clone().try_acquire_owned() else {
+                    continue; // Busy: dropping the connection is the answer.
+                };
                 let rt = runtime.clone();
+                let secret = secret.clone();
                 tokio::spawn(async move {
-                    let (reader, mut writer) = stream.split();
-                    let mut line = String::new();
-                    let mut buf_reader = BufReader::new(reader);
-                    if buf_reader.read_line(&mut line).await.is_ok() {
-                        let resp = match serde_json::from_str::<IpcRequest>(line.trim()) {
-                            Ok(req) => handle_request(&rt, req).await,
-                            Err(err) => IpcResponse::Error {
-                                message: format!("invalid request: {err}"),
-                            },
-                        };
-                        if let Ok(json) = serde_json::to_string(&resp) {
-                            let _ = writer.write_all(json.as_bytes()).await;
-                            let _ = writer.write_all(b"\n").await;
-                        }
-                    }
+                    let _slot = slot;
+                    serve_one(stream, rt, &secret).await;
                 });
             }
         }
+    }
+}
+
+/// Largest request line: requests are tiny; only responses (status) can be large.
+const MAX_REQUEST_LINE: u64 = 64 * 1024;
+
+async fn serve_one(mut stream: TcpStream, rt: Arc<DaemonRuntime>, secret: &str) {
+    let (reader, mut writer) = stream.split();
+    // Socket reads and writes are time-bounded; the request itself is not (a configuration
+    // reload must never be cut in the middle).
+    let mut line = String::new();
+    let mut reader = BufReader::new(reader.take(MAX_REQUEST_LINE));
+    if !matches!(
+        tokio::time::timeout(IPC_TIMEOUT, reader.read_line(&mut line)).await,
+        Ok(Ok(_))
+    ) {
+        return;
+    }
+    let resp = match line.trim().split_once(' ') {
+        Some((given, json)) if secret_matches(secret, given) => {
+            match serde_json::from_str::<IpcRequest>(json) {
+                Ok(req) => handle_request(&rt, req).await,
+                Err(err) => IpcResponse::Error {
+                    message: format!("invalid request: {err}"),
+                },
+            }
+        }
+        _ => IpcResponse::Error {
+            message: "unauthorized".into(),
+        },
+    };
+    if let Ok(mut json) = serde_json::to_string(&resp) {
+        json.push('\n');
+        let _ = tokio::time::timeout(IPC_TIMEOUT, writer.write_all(json.as_bytes())).await;
     }
 }
 
@@ -55,14 +93,12 @@ async fn handle_request(rt: &Arc<DaemonRuntime>, req: IpcRequest) -> IpcResponse
         IpcRequest::Status => {
             let cfg = rt.config.read().await.clone();
             let eng_opt = rt.engine.read().await.clone();
-            let (snapshot, paused, recent_activity) = if let Some(eng) = eng_opt {
-                (
-                    rt.status_rx.borrow().clone(),
-                    eng.is_paused(),
-                    eng.activity.recent(60),
-                )
-            } else {
-                (EngineSnapshot::default(), false, Vec::new())
+            // The published status is the truth even without an engine: a start-up failure
+            // (not logged in, official client running) is reported there, never as "Idle".
+            let snapshot = rt.status_rx.borrow().clone();
+            let (paused, recent_activity) = match eng_opt {
+                Some(eng) => (eng.is_paused(), eng.activity.recent(60)),
+                None => (false, Vec::new()),
             };
             let conflicts = rt.db.list_unresolved_conflicts().unwrap_or_default();
             let report = DaemonStatusReport {
@@ -119,16 +155,7 @@ async fn handle_request(rt: &Arc<DaemonRuntime>, req: IpcRequest) -> IpcResponse
 }
 
 pub async fn send_ipc(port: u16, req: &IpcRequest) -> anyhow::Result<IpcResponse> {
-    let mut stream = TcpStream::connect(format!("127.0.0.1:{port}")).await?;
-    let json = serde_json::to_string(req)?;
-    stream.write_all(json.as_bytes()).await?;
-    stream.write_all(b"\n").await?;
-
-    let mut reader = BufReader::new(stream);
-    let mut resp_line = String::new();
-    reader.read_line(&mut resp_line).await?;
-    let resp: IpcResponse = serde_json::from_str(resp_line.trim())?;
-    Ok(resp)
+    Ok(send_request(port, req).await?)
 }
 
 pub async fn ping_daemon(port: u16) -> bool {

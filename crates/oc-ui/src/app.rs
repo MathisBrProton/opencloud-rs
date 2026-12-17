@@ -16,12 +16,9 @@ use oc_protocol::auth::{
 };
 use oc_protocol::build_http_client;
 use oc_protocol::capabilities::fetch_capabilities;
-use oc_protocol::graph::{create_public_link, list_spaces, SpaceInfo};
+use oc_protocol::graph::{list_spaces, SpaceInfo};
 use oc_protocol::normalize_server_url;
 use oc_protocol::sse::OPENCLOUD_SSE_PATH;
-use oc_vfs_win::register_sync_root;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::TcpStream;
 
 use crate::theme::{
     apply_theme, card_frame, pill, ACCENT, AMBER, BG_SIDEBAR, CYAN, GREEN, RED, TEXT_MUTED,
@@ -95,7 +92,7 @@ impl OpenCloudApp {
             .account
             .as_ref()
             .map(|a| a.server_url.clone())
-            .unwrap_or_else(|| "https://cloud.example.org".to_string());
+            .unwrap_or_default();
 
         let initial_tab = if cfg.account.is_none() {
             Tab::Account
@@ -140,11 +137,7 @@ impl OpenCloudApp {
         }
 
         let (tx, rx) = mpsc::channel();
-        let syncignore_text = cfg
-            .spaces
-            .first()
-            .and_then(|s| std::fs::read_to_string(s.local_path.join(".syncignore")).ok())
-            .unwrap_or_else(|| "# Exemple : dossiers ou fichiers à ignorer\nnode_modules\ntarget/\n*.log\n".into());
+        let syncignore_text = read_syncignore(cfg.spaces.first());
 
         Self {
             rt,
@@ -174,6 +167,24 @@ impl OpenCloudApp {
             syncignore_space_idx: 0,
             syncignore_text,
         }
+    }
+
+    /// Changes the configuration *as it is on disk now* (the CLI may have changed it since
+    /// this window loaded it), saves it and tells the daemon.
+    fn update_config(&mut self, change: impl FnOnce(&mut AppConfig)) -> anyhow::Result<()> {
+        let path = AppConfig::default_config_path();
+        let mut cfg = AppConfig::load_or_default(&path)?;
+        change(&mut cfg);
+        cfg.save_atomic(&path)?;
+        self.config = cfg;
+        // The space list may have changed: the exclusions shown must be those of the space
+        // they will be saved to.
+        if self.syncignore_space_idx >= self.config.spaces.len() {
+            self.syncignore_space_idx = 0;
+        }
+        self.syncignore_text = read_syncignore(self.config.spaces.get(self.syncignore_space_idx));
+        self.send_daemon_fire_and_forget(IpcRequest::ReloadConfig);
+        Ok(())
     }
 
     fn reload_local_config(&mut self) {
@@ -423,6 +434,29 @@ impl OpenCloudApp {
             });
         });
 
+        // What needs the user's attention: errors, items waiting for a retry, blocked deletions.
+        if r.snapshot.last_error.is_some() || r.snapshot.failed_items > 0 {
+            ui.add_space(6.0);
+            card_frame().show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                if r.snapshot.failed_items > 0 {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} élément(s) non synchronisé(s) — nouvel essai automatique",
+                            r.snapshot.failed_items
+                        ))
+                        .color(AMBER)
+                        .strong(),
+                    );
+                }
+                if let Some(err) = &r.snapshot.last_error {
+                    for line in err.lines() {
+                        ui.label(RichText::new(line).color(RED));
+                    }
+                }
+            });
+        }
+
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             if ui.button("Synchroniser maintenant").clicked() {
@@ -439,7 +473,7 @@ impl OpenCloudApp {
             }
             if let Some(url) = &r.server_url {
                 if ui.button("OpenCloud Web").clicked() {
-                    let _ = std::process::Command::new("cmd").args(["/C", "start", "", url]).spawn();
+                    let _ = oc_core::win_integration::open_url(url);
                 }
             }
         });
@@ -527,15 +561,22 @@ impl OpenCloudApp {
             ui.add_space(4.0);
         }
 
-        if let Some(i) = remove_idx {
-            self.config.spaces.remove(i);
-            let _ = self.config.save_atomic(&AppConfig::default_config_path());
-            self.send_daemon_fire_and_forget(IpcRequest::ReloadConfig);
+        // Changes are applied by space id: indexes may differ in the configuration on disk.
+        if let Some(id) = remove_idx.map(|i| self.config.spaces[i].space_id.clone()) {
+            if let Err(e) = self.update_config(|c| c.spaces.retain(|s| s.space_id != id)) {
+                self.banner_msg = Some((e.to_string(), true));
+            }
         }
         if let Some(i) = toggle_idx {
-            self.config.spaces[i].paused = !self.config.spaces[i].paused;
-            let _ = self.config.save_atomic(&AppConfig::default_config_path());
-            self.send_daemon_fire_and_forget(IpcRequest::ReloadConfig);
+            let (id, paused) = (self.config.spaces[i].space_id.clone(), !self.config.spaces[i].paused);
+            let res = self.update_config(|c| {
+                if let Some(s) = c.spaces.iter_mut().find(|s| s.space_id == id) {
+                    s.paused = paused;
+                }
+            });
+            if let Err(e) = res {
+                self.banner_msg = Some((e.to_string(), true));
+            }
         }
 
         ui.add_space(10.0);
@@ -597,27 +638,24 @@ impl OpenCloudApp {
                         PathBuf::from(self.new_space_folder.trim())
                     };
                     let mode = if self.new_space_vfs { SyncMode::Vfs } else { SyncMode::Local };
-                    if mode == SyncMode::Vfs {
-                        if let Err(e) = register_sync_root(&path, "opencloud-rs", &format!("OpenCloud RS - {}", sp.name)) {
-                            self.banner_msg = Some((format!("Erreur VFS : {e}"), true));
-                            return;
-                        }
-                    }
-                    self.config.spaces.retain(|s| s.space_id != sp.id);
-                    self.config.spaces.push(SpaceSyncConfig {
-                        space_id: sp.id,
-                        name: sp.name.clone(),
-                        local_path: path,
-                        dav_url: sp.webdav_url,
-                        mode,
-                        paused: false,
+                    // The daemon registers the cloud folder itself on reload (one owner, one
+                    // provider id per space).
+                    let name = sp.name.clone();
+                    let res = self.update_config(|c| {
+                        c.spaces.retain(|s| s.space_id != sp.id);
+                        c.spaces.push(SpaceSyncConfig {
+                            space_id: sp.id,
+                            name: sp.name,
+                            local_path: path,
+                            dav_url: sp.webdav_url,
+                            mode,
+                            paused: false,
+                        });
                     });
-                    if let Err(e) = self.config.save_atomic(&AppConfig::default_config_path()) {
-                        self.banner_msg = Some((e.to_string(), true));
-                    } else {
-                        self.send_daemon_fire_and_forget(IpcRequest::ReloadConfig);
-                        self.banner_msg = Some((format!("Space '{}' ajouté !", sp.name), false));
-                    }
+                    self.banner_msg = Some(match res {
+                        Ok(()) => (format!("Space '{name}' ajouté !"), false),
+                        Err(e) => (e.to_string(), true),
+                    });
                 }
             }
         });
@@ -645,33 +683,17 @@ impl OpenCloudApp {
             if ui.add_enabled(can_share, egui::Button::new("Créer et copier le lien")).clicked() {
                 self.share_busy = true;
                 let file_str = self.share_file_input.trim().to_string();
-                let cfg = self.config.clone();
+                let port = self.config.ipc_port;
                 let tx = self.tx.clone();
                 self.rt.spawn(async move {
-                    let res = async {
-                        let account = cfg
-                            .account
-                            .as_ref()
-                            .ok_or_else(|| anyhow::anyhow!("Aucun compte connecté"))?;
-                        let abs_file = std::fs::canonicalize(&file_str)?;
-                        let (space, rel_path) = cfg
-                            .spaces
-                            .iter()
-                            .find_map(|sp| {
-                                let abs_root = std::fs::canonicalize(&sp.local_path).ok()?;
-                                let rel = abs_file.strip_prefix(abs_root).ok()?;
-                                Some((sp, rel.to_string_lossy().replace('\\', "/")))
-                            })
-                            .ok_or_else(|| anyhow::anyhow!("Fichier hors d'un dossier synchronisé"))?;
-                        let http = build_http_client()?;
-                        let tokens = TokenManager::from_keyring(http.clone(), &account.server_url)?;
-                        let tok = tokens.access_token().await?;
-                        create_public_link(&http, &account.server_url, &tok, &space.space_id, &rel_path)
-                            .await
-                            .map_err(Into::into)
-                    }
-                    .await
-                    .map_err(|e: anyhow::Error| e.to_string());
+                    // The daemon creates the link with its own session: two processes
+                    // refreshing the same OIDC token could log each other out.
+                    let res = match send_ipc_req(port, &IpcRequest::CreateShare { local_path: file_str }).await {
+                        Ok(IpcResponse::ShareLink { url }) => Ok(url),
+                        Ok(IpcResponse::Error { message }) => Err(message),
+                        Ok(_) => Err("réponse inattendue du service".to_string()),
+                        Err(e) => Err(format!("service OpenCloud RS injoignable : {e}")),
+                    };
                     let _ = tx.send(UiAsyncEvent::ShareResult(res));
                 });
             }
@@ -806,17 +828,18 @@ impl OpenCloudApp {
             ui.add(egui::Slider::new(&mut self.perf_poll_secs, 15..=300).text("Secours poll ETag (s)"));
 
             if ui.button("Enregistrer et appliquer").clicked() {
-                self.config.performance.debounce_ms = self.perf_debounce_ms;
-                self.config.performance.max_concurrent_transfers = self.perf_concurrency;
-                self.config.performance.tus_threshold_bytes = self.perf_tus_mb * 1_000_000;
-                self.config.performance.fallback_poll_secs = self.perf_poll_secs;
-                match self.config.save_atomic(&AppConfig::default_config_path()) {
-                    Ok(()) => {
-                        self.send_daemon_fire_and_forget(IpcRequest::ReloadConfig);
-                        self.banner_msg = Some(("Paramètres enregistrés et appliqués.".into(), false));
-                    }
-                    Err(e) => self.banner_msg = Some((e.to_string(), true)),
-                }
+                let (debounce, conc, tus, poll) =
+                    (self.perf_debounce_ms, self.perf_concurrency, self.perf_tus_mb * 1_000_000, self.perf_poll_secs);
+                let res = self.update_config(|c| {
+                    c.performance.debounce_ms = debounce;
+                    c.performance.max_concurrent_transfers = conc;
+                    c.performance.tus_threshold_bytes = tus;
+                    c.performance.fallback_poll_secs = poll;
+                });
+                self.banner_msg = Some(match res {
+                    Ok(()) => ("Paramètres enregistrés et appliqués.".into(), false),
+                    Err(e) => (e.to_string(), true),
+                });
             }
         });
 
@@ -824,6 +847,19 @@ impl OpenCloudApp {
             ui.add_space(8.0);
             card_frame().show(ui, |ui| {
                 ui.label(RichText::new("Exclusions (.syncignore)").strong());
+                let before = self.syncignore_space_idx;
+                egui::ComboBox::from_id_salt("syncignore_space")
+                    .selected_text(
+                        self.config.spaces.get(self.syncignore_space_idx).map(|s| s.name.clone()).unwrap_or_default(),
+                    )
+                    .show_ui(ui, |ui| {
+                        for (i, sp) in self.config.spaces.iter().enumerate() {
+                            ui.selectable_value(&mut self.syncignore_space_idx, i, &sp.name);
+                        }
+                    });
+                if before != self.syncignore_space_idx {
+                    self.syncignore_text = read_syncignore(self.config.spaces.get(self.syncignore_space_idx));
+                }
                 if let Some(sp) = self.config.spaces.get(self.syncignore_space_idx) {
                     ui.label(RichText::new(sp.local_path.join(".syncignore").display().to_string()).color(TEXT_MUTED).size(11.5));
                     ui.add(egui::TextEdit::multiline(&mut self.syncignore_text).desired_rows(4).desired_width(f32::INFINITY));
@@ -843,15 +879,12 @@ impl OpenCloudApp {
     }
 }
 
-async fn send_ipc_req(port: u16, req: &IpcRequest) -> anyhow::Result<IpcResponse> {
-    let mut stream = TcpStream::connect(format!("127.0.0.1:{port}")).await?;
-    let json = serde_json::to_string(req)?;
-    stream.write_all(json.as_bytes()).await?;
-    stream.write_all(b"\n").await?;
+fn read_syncignore(space: Option<&SpaceSyncConfig>) -> String {
+    space
+        .and_then(|s| std::fs::read_to_string(s.local_path.join(".syncignore")).ok())
+        .unwrap_or_else(|| "# Exemple : dossiers ou fichiers à ignorer\nnode_modules\ntarget/\n*.log\n".into())
+}
 
-    let mut reader = BufReader::new(stream);
-    let mut resp_line = String::new();
-    reader.read_line(&mut resp_line).await?;
-    let resp: IpcResponse = serde_json::from_str(resp_line.trim())?;
-    Ok(resp)
+async fn send_ipc_req(port: u16, req: &IpcRequest) -> anyhow::Result<IpcResponse> {
+    Ok(oc_core::ipc_types::send_request(port, req).await?)
 }

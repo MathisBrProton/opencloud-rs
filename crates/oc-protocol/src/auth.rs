@@ -6,7 +6,7 @@ use base64::Engine;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, RwLock};
 use url::Url;
@@ -32,13 +32,26 @@ pub struct OidcEndpoints {
     pub userinfo_endpoint: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct TokenSet {
     pub access_token: String,
     pub refresh_token: Option<String>,
     pub expires_at_unix: i64,
     pub token_endpoint: String,
     pub client_id: String,
+}
+
+/// Never prints the secrets (logs, panics, `{:?}`).
+impl std::fmt::Debug for TokenSet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TokenSet")
+            .field("access_token", &"<redacted>")
+            .field("refresh_token", &self.refresh_token.as_ref().map(|_| "<redacted>"))
+            .field("expires_at_unix", &self.expires_at_unix)
+            .field("token_endpoint", &self.token_endpoint)
+            .field("client_id", &self.client_id)
+            .finish()
+    }
 }
 
 impl TokenSet {
@@ -127,7 +140,7 @@ pub async fn discover_webfinger(http: &reqwest::Client, server_url: &str) -> Res
         .append_pair("resource", &base)
         .append_pair("platform", "desktop");
 
-    let resp = http.get(url).send().await?;
+    let resp = http.get(url).timeout(crate::CONTROL_TIMEOUT).send().await?;
     let status = resp.status();
     let text = resp.text().await?;
     if !status.is_success() {
@@ -142,7 +155,7 @@ pub async fn discover_webfinger(http: &reqwest::Client, server_url: &str) -> Res
 pub async fn discover_oidc(http: &reqwest::Client, issuer_url: &str) -> Result<OidcEndpoints> {
     let base = normalize_server_url(issuer_url)?;
     let url = format!("{base}/.well-known/openid-configuration");
-    let resp = http.get(url).send().await?;
+    let resp = http.get(url).timeout(crate::CONTROL_TIMEOUT).send().await?;
     let status = resp.status();
     let text = resp.text().await?;
     if !status.is_success() {
@@ -152,6 +165,12 @@ pub async fn discover_oidc(http: &reqwest::Client, issuer_url: &str) -> Result<O
         });
     }
     let raw: RawOidcConfig = serde_json::from_str(&text)?;
+    // These URLs are opened in the browser and receive the tokens: never anything but https.
+    for u in [&raw.authorization_endpoint, &raw.token_endpoint] {
+        if !crate::is_secure_url(u) {
+            return Err(ProtocolError::Oidc(format!("insecure OIDC endpoint refused: {u}")));
+        }
+    }
     Ok(OidcEndpoints {
         issuer: raw.issuer,
         authorization_endpoint: raw.authorization_endpoint,
@@ -225,6 +244,7 @@ pub async fn login_interactive(http: &reqwest::Client, server_url: &str) -> Resu
             ("client_id", wf.client_id.as_str()),
             ("code_verifier", pkce.verifier.as_str()),
         ])
+        .timeout(crate::CONTROL_TIMEOUT)
         .send()
         .await?;
 
@@ -253,25 +273,38 @@ async fn await_loopback_code(listener: TcpListener, expected_state: &str) -> Res
         loop {
             let (mut stream, _) = listener.accept().await?;
             let (reader, mut writer) = stream.split();
-            let mut buf_reader = BufReader::new(reader);
+            let mut buf_reader = BufReader::new(reader.take(16 * 1024));
             let mut request_line = String::new();
-            buf_reader.read_line(&mut request_line).await?;
-
-            let target = request_line
-                .split_whitespace()
-                .nth(1)
-                .unwrap_or("/")
-                .to_string();
-
-            if target.starts_with("/favicon") {
-                let _ = writer
-                    .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
-                    .await;
+            // Browsers open speculative connections that send nothing, or close at once:
+            // those are skipped, never taken for the answer.
+            let read = tokio::time::timeout(
+                tokio::time::Duration::from_secs(5),
+                buf_reader.read_line(&mut request_line),
+            )
+            .await;
+            if !matches!(read, Ok(Ok(n)) if n > 0) {
                 continue;
             }
 
-            let url = Url::parse(&format!("http://127.0.0.1{target}"))?;
+            let Some(target) = request_line.split_whitespace().nth(1).map(str::to_string) else {
+                continue;
+            };
+            let not_found = async |w: &mut tokio::net::tcp::WriteHalf<'_>| {
+                let _ = w
+                    .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+                let _ = w.shutdown().await;
+            };
+            let Ok(url) = Url::parse(&format!("http://127.0.0.1{target}")) else {
+                not_found(&mut writer).await;
+                continue;
+            };
             let params: HashMap<String, String> = url.query_pairs().into_owned().collect();
+            // Not the redirect (favicon, prefetch...): answer and keep waiting.
+            if !params.contains_key("state") {
+                not_found(&mut writer).await;
+                continue;
+            }
 
             if let Some(err) = params.get("error") {
                 let desc = params.get("error_description").cloned().unwrap_or_default();
@@ -335,34 +368,51 @@ fn decode_token_chunks(chunks: &[String]) -> Result<TokenSet> {
 
 /// Persists token sets securely in the OS keyring, chunked to stay well under
 /// Windows Credential Manager's 2560-byte (`CRED_MAX_CREDENTIAL_BLOB_SIZE`) limit.
+fn keyring_entry(name: &str) -> Result<keyring::Entry> {
+    keyring::Entry::new(KEYRING_SERVICE, name).map_err(|e| ProtocolError::Keyring(e.to_string()))
+}
+
+/// Saves the tokens without ever leaving an unreadable mix of old and new parts: the parts go
+/// under a new generation first, the manifest is switched last (a single write), then the
+/// previous generation is removed. A crash at any step leaves either the old or the new set.
 pub fn save_tokens_to_keyring(server_url: &str, tokens: &TokenSet) -> Result<()> {
     let key = normalize_server_url(server_url)?;
     let chunks = encode_token_chunks(tokens)?;
+    let previous = keyring_entry(&key)?.get_password().ok();
+    let generation = format!("{:016x}", rand::random::<u64>());
 
     for (idx, chunk) in chunks.iter().enumerate() {
-        let part_key = format!("{key}#part{idx}");
-        let entry = keyring::Entry::new(KEYRING_SERVICE, &part_key)
-            .map_err(|e| ProtocolError::Keyring(e.to_string()))?;
-        entry
+        keyring_entry(&format!("{key}#{generation}#{idx}"))?
             .set_password(chunk)
             .map_err(|e| ProtocolError::Keyring(e.to_string()))?;
     }
-
-    let manifest = format!("v2:{}", chunks.len());
-    let manifest_entry =
-        keyring::Entry::new(KEYRING_SERVICE, &key).map_err(|e| ProtocolError::Keyring(e.to_string()))?;
-    manifest_entry
-        .set_password(&manifest)
+    keyring_entry(&key)?
+        .set_password(&format!("v3:{generation}:{}", chunks.len()))
         .map_err(|e| ProtocolError::Keyring(e.to_string()))?;
 
-    // Best-effort cleanup of any stale trailing chunks from a previous longer token.
-    for idx in chunks.len()..(chunks.len() + 4) {
-        let part_key = format!("{key}#part{idx}");
-        if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, &part_key) {
+    // Best-effort cleanup of the previous generation.
+    let old_parts: Vec<String> = match previous.as_deref().map(parse_manifest) {
+        Some(Some((Some(g), n))) => (0..n).map(|i| format!("{key}#{g}#{i}")).collect(),
+        Some(Some((None, n))) => (0..n + 4).map(|i| format!("{key}#part{i}")).collect(),
+        _ => Vec::new(),
+    };
+    for part in old_parts {
+        if let Ok(entry) = keyring_entry(&part) {
             let _ = entry.delete_credential();
         }
     }
     Ok(())
+}
+
+/// `v3:<generation>:<count>` or legacy `v2:<count>` (parts `#part<i>`).
+fn parse_manifest(raw: &str) -> Option<(Option<String>, usize)> {
+    // A corrupt manifest must not make us allocate or read without bound.
+    let count = |n: &str| n.trim().parse::<usize>().ok().filter(|n| (1..=64).contains(n));
+    if let Some(rest) = raw.strip_prefix("v3:") {
+        let (g, n) = rest.split_once(':')?;
+        return Some((Some(g.to_string()), count(n)?));
+    }
+    raw.strip_prefix("v2:").and_then(count).map(|n| (None, n))
 }
 
 pub fn load_tokens_from_keyring(server_url: &str) -> Result<TokenSet> {
@@ -373,14 +423,15 @@ pub fn load_tokens_from_keyring(server_url: &str) -> Result<TokenSet> {
         .get_password()
         .map_err(|e| ProtocolError::Keyring(e.to_string()))?;
 
-    if let Some(count_str) = raw.strip_prefix("v2:") {
-        let count: usize = count_str
-            .trim()
-            .parse()
-            .map_err(|_| ProtocolError::Keyring("corrupt v2 token manifest".into()))?;
+    if raw.starts_with("v2:") || raw.starts_with("v3:") {
+        let (generation, count) =
+            parse_manifest(&raw).ok_or_else(|| ProtocolError::Keyring("corrupt token manifest".into()))?;
         let mut chunks = Vec::with_capacity(count);
         for idx in 0..count {
-            let part_key = format!("{key}#part{idx}");
+            let part_key = match &generation {
+                Some(g) => format!("{key}#{g}#{idx}"),
+                None => format!("{key}#part{idx}"),
+            };
             let part_entry = keyring::Entry::new(KEYRING_SERVICE, &part_key)
                 .map_err(|e| ProtocolError::Keyring(e.to_string()))?;
             let part = part_entry
@@ -422,6 +473,10 @@ impl TokenManager {
         Ok(Self::new(http, base, tokens, true))
     }
 
+    pub fn server_url(&self) -> &str {
+        &self.server_url
+    }
+
     /// Returns a valid access token, refreshing proactively if near expiry.
     pub async fn access_token(&self) -> Result<String> {
         {
@@ -433,14 +488,41 @@ impl TokenManager {
         self.force_refresh().await
     }
 
-    /// Forces a token refresh (serialized across tasks to prevent refresh-token rotation races).
+    /// Refreshes a token close to expiry (serialized across tasks to prevent refresh-token
+    /// rotation races).
     pub async fn force_refresh(&self) -> Result<String> {
+        self.refresh_unless(|t| !t.needs_refresh()).await
+    }
+
+    /// The server refused `rejected` (401) although it may not look expired (revoked, clock
+    /// skew): get a new one, unless another task already replaced it meanwhile.
+    pub async fn refresh_rejected(&self, rejected: &str) -> Result<String> {
+        self.refresh_unless(|t| t.access_token != rejected).await
+    }
+
+    async fn refresh_unless(&self, still_valid: impl Fn(&TokenSet) -> bool) -> Result<String> {
         let _gate = self.refresh_gate.lock().await;
         // Double-check after acquiring lock in case another task just refreshed.
         {
             let guard = self.tokens.read().await;
-            if !guard.needs_refresh() {
+            if still_valid(&guard) {
                 return Ok(guard.access_token.clone());
+            }
+        }
+        // Another process (UI, CLI) sharing the keyring may have refreshed meanwhile: its
+        // refresh token rotated ours out, so adopt its tokens instead of failing with ours.
+        if self.persist_keyring {
+            if let Ok(stored) = load_tokens_from_keyring(&self.server_url) {
+                let mut guard = self.tokens.write().await;
+                // Only a newer token set (a failed keyring write leaves an older one there).
+                if stored.access_token != guard.access_token
+                    && stored.expires_at_unix > guard.expires_at_unix
+                {
+                    *guard = stored;
+                    if still_valid(&guard) {
+                        return Ok(guard.access_token.clone());
+                    }
+                }
             }
         }
 
@@ -458,6 +540,7 @@ impl TokenManager {
                 ("refresh_token", refresh_tok),
                 ("client_id", current.client_id.as_str()),
             ])
+            .timeout(crate::CONTROL_TIMEOUT)
             .send()
             .await?;
 

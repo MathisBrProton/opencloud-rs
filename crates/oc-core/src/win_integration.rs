@@ -283,11 +283,15 @@ mod win {
                             break;
                         }
                         v_idx += 1;
-                        let u16_len = (data_len as usize) / 2;
-                        let u16_slice = unsafe {
-                            std::slice::from_raw_parts(data.as_ptr() as *const u16, u16_len)
-                        };
-                        let val_str = String::from_utf16_lossy(u16_slice)
+                        // `data` is a byte buffer: rebuild the UTF-16 units instead of casting
+                        // the pointer (a u16 read from an odd address is undefined behaviour).
+                        let units: Vec<u16> = data[..(data_len as usize).min(data.len())]
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
+                            .map(|b| u16::from_le_bytes(*b))
+                            .collect();
+                        let val_str = String::from_utf16_lossy(&units)
                             .trim_end_matches('\0')
                             .to_string();
                         let norm_val = normalize_reg_path(&val_str);
@@ -359,23 +363,56 @@ mod win {
     }
 
     pub fn copy_to_clipboard(text: &str) -> Result<()> {
+        use windows::Win32::Foundation::{GlobalFree, HGLOBAL};
+        /// Closes the clipboard on every path, early returns included.
+        struct Opened;
+        impl Drop for Opened {
+            fn drop(&mut self) {
+                // SAFETY: only built after a successful `OpenClipboard`.
+                unsafe {
+                    let _ = CloseClipboard();
+                }
+            }
+        }
+        let err = |e: windows::core::Error| CoreError::Io(std::io::Error::other(e.to_string()));
         let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
         let byte_len = wide.len() * 2;
+        // SAFETY: standard clipboard protocol; the global memory is either handed over to the
+        // clipboard (`SetClipboardData` success) or freed here.
         unsafe {
-            OpenClipboard(None).map_err(|e| CoreError::Io(std::io::Error::other(e.to_string())))?;
-            let _ = EmptyClipboard();
-            let hmem = GlobalAlloc(GMEM_MOVEABLE, byte_len)
-                .map_err(|e| CoreError::Io(std::io::Error::other(e.to_string())))?;
+            OpenClipboard(None).map_err(err)?;
+            let _open = Opened;
+            EmptyClipboard().map_err(err)?;
+            let hmem: HGLOBAL = GlobalAlloc(GMEM_MOVEABLE, byte_len).map_err(err)?;
             let ptr = GlobalLock(hmem);
             if ptr.is_null() {
-                let _ = CloseClipboard();
+                let _ = GlobalFree(hmem);
                 return Err(CoreError::Io(std::io::Error::other("GlobalLock failed")));
             }
             std::ptr::copy_nonoverlapping(wide.as_ptr() as *const u8, ptr as *mut u8, byte_len);
             let _ = GlobalUnlock(hmem);
-            let res = SetClipboardData(CF_UNICODETEXT_ID, HANDLE(hmem.0));
-            let _ = CloseClipboard();
-            res.map_err(|e| CoreError::Io(std::io::Error::other(e.to_string())))?;
+            if let Err(e) = SetClipboardData(CF_UNICODETEXT_ID, HANDLE(hmem.0)) {
+                let _ = GlobalFree(hmem);
+                return Err(err(e));
+            }
+        }
+        Ok(())
+    }
+
+    /// Opens a web page in the default browser. Only `http(s)` URLs: the value comes from the
+    /// configuration, and handing anything else to the shell could start a program.
+    pub fn open_url(url: &str) -> Result<()> {
+        use windows::Win32::UI::Shell::ShellExecuteW;
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        let parsed = reqwest::Url::parse(url).map_err(|e| CoreError::Vfs(format!("URL invalide : {e}")))?;
+        if !matches!(parsed.scheme(), "https" | "http") {
+            return Err(CoreError::Vfs(format!("URL refusée (schéma {})", parsed.scheme())));
+        }
+        let target = HSTRING::from(parsed.as_str());
+        // SAFETY: plain shell call with valid NUL-terminated strings.
+        let h = unsafe { ShellExecuteW(None, &HSTRING::from("open"), &target, PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) };
+        if h.0 as isize <= 32 {
+            return Err(CoreError::Vfs(format!("impossible d'ouvrir le navigateur ({})", h.0 as isize)));
         }
         Ok(())
     }
@@ -383,7 +420,7 @@ mod win {
 
 #[cfg(windows)]
 pub use win::{
-    copy_to_clipboard, is_autostart_enabled, is_context_menu_installed, set_autostart,
+    copy_to_clipboard, is_autostart_enabled, is_context_menu_installed, open_url, set_autostart,
     set_context_menu, set_thumbnail_provider,
 };
 
@@ -409,6 +446,11 @@ pub fn set_context_menu(_enabled: bool, _cli_exe: &Path) -> Result<()> {
 
 #[cfg(not(windows))]
 pub fn copy_to_clipboard(_text: &str) -> Result<()> {
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn open_url(_url: &str) -> Result<()> {
     Ok(())
 }
 

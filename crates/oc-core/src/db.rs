@@ -96,13 +96,12 @@ impl SyncDb {
                 resolved      INTEGER NOT NULL DEFAULT 0
             );
 
-            CREATE TABLE IF NOT EXISTS tus_uploads (
-                space_id   TEXT NOT NULL,
-                rel_path   TEXT NOT NULL,
-                upload_url TEXT NOT NULL,
-                file_size  INTEGER NOT NULL,
-                file_mtime INTEGER NOT NULL,
-                offset     INTEGER NOT NULL,
+            CREATE TABLE IF NOT EXISTS sync_errors (
+                space_id      TEXT NOT NULL,
+                rel_path      TEXT NOT NULL,
+                retries       INTEGER NOT NULL,
+                next_try_unix INTEGER NOT NULL,
+                message       TEXT NOT NULL,
                 PRIMARY KEY (space_id, rel_path)
             );
 
@@ -137,6 +136,114 @@ impl SyncDb {
             params![space_id, root_etag, now],
         )?;
         Ok(())
+    }
+
+    /// Records directory ETags in one transaction (rows that do not exist are left alone).
+    pub fn update_dir_etags<'a>(
+        &self,
+        space_id: &str,
+        dirs: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> Result<()> {
+        let mut guard = self.conn.lock().expect("db mutex poisoned");
+        let tx = guard.transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "UPDATE items SET etag = ?3 WHERE space_id = ?1 AND rel_path = ?2 AND is_dir = 1",
+            )?;
+            for (rel_path, etag) in dirs {
+                stmt.execute(params![space_id, rel_path, etag])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Records a failed item and schedules its next try: right away the first time, then
+    /// 5 s, 25 s, ~2 min, ~10 min, ~1 h, ~5 h, 24 h (transient errors stop at 1 min).
+    /// Returns the number of consecutive failures.
+    pub fn record_failure(&self, space_id: &str, rel_path: &str, message: &str, transient: bool) -> Result<u32> {
+        let guard = self.conn.lock().expect("db mutex poisoned");
+        let prev: u32 = guard
+            .query_row(
+                "SELECT retries FROM sync_errors WHERE space_id = ?1 AND rel_path = ?2",
+                params![space_id, rel_path],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let retries = prev + 1;
+        let cap: u64 = if transient { 60 } else { 24 * 3600 };
+        let delay = if retries == 1 { 0 } else { (5u64 * 5u64.pow((retries - 2).min(8))).min(cap) };
+        let next = chrono::Utc::now().timestamp() + delay as i64;
+        guard.execute(
+            "INSERT INTO sync_errors(space_id, rel_path, retries, next_try_unix, message)
+             VALUES(?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(space_id, rel_path) DO UPDATE SET retries = excluded.retries,
+               next_try_unix = excluded.next_try_unix, message = excluded.message",
+            params![space_id, rel_path, retries, next, message],
+        )?;
+        Ok(retries)
+    }
+
+    /// Records a problem that retrying cannot fix (e.g. a name Windows refuses): visible in
+    /// the error count, never retried until the item changes or disappears.
+    pub fn note_permanent_issue(&self, space_id: &str, rel_path: &str, message: &str) -> Result<()> {
+        let guard = self.conn.lock().expect("db mutex poisoned");
+        guard.execute(
+            "INSERT INTO sync_errors(space_id, rel_path, retries, next_try_unix, message)
+             VALUES(?1, ?2, 0, ?3, ?4)
+             ON CONFLICT(space_id, rel_path) DO UPDATE SET message = excluded.message",
+            params![space_id, rel_path, i64::MAX / 2, message],
+        )?;
+        Ok(())
+    }
+
+    /// Drops failure entries for which `keep` returns false (items that no longer exist).
+    pub fn prune_failures(&self, space_id: &str, keep: impl Fn(&str) -> bool) -> Result<()> {
+        let paths: Vec<String> = self.failures(space_id)?.into_keys().collect();
+        for p in paths.into_iter().filter(|p| !keep(p)) {
+            self.clear_failure(space_id, &p)?;
+        }
+        Ok(())
+    }
+
+    /// Seconds until the earliest scheduled retry (0 if one is due), if any is pending.
+    pub fn next_retry_in_secs(&self) -> Result<Option<u64>> {
+        let guard = self.conn.lock().expect("db mutex poisoned");
+        let next: Option<i64> = guard.query_row(
+            "SELECT MIN(next_try_unix) FROM sync_errors WHERE retries > 0",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(next.map(|n| (n - chrono::Utc::now().timestamp()).max(0) as u64))
+    }
+
+    pub fn clear_failure(&self, space_id: &str, rel_path: &str) -> Result<()> {
+        let guard = self.conn.lock().expect("db mutex poisoned");
+        guard.execute(
+            "DELETE FROM sync_errors WHERE space_id = ?1 AND rel_path = ?2",
+            params![space_id, rel_path],
+        )?;
+        Ok(())
+    }
+
+    /// Items currently failing, with whether they must wait (`next_try` in the future).
+    pub fn failures(&self, space_id: &str) -> Result<HashMap<String, (bool, String)>> {
+        let now = chrono::Utc::now().timestamp();
+        let guard = self.conn.lock().expect("db mutex poisoned");
+        let mut stmt = guard.prepare_cached(
+            "SELECT rel_path, next_try_unix, message FROM sync_errors WHERE space_id = ?1",
+        )?;
+        let rows = stmt.query_map(params![space_id], |r| {
+            let next: i64 = r.get(1)?;
+            Ok((r.get::<_, String>(0)?, (next > now, r.get::<_, String>(2)?)))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn failure_count(&self) -> Result<usize> {
+        let guard = self.conn.lock().expect("db mutex poisoned");
+        let n: i64 = guard.query_row("SELECT COUNT(*) FROM sync_errors", [], |r| r.get(0))?;
+        Ok(n as usize)
     }
 
     pub fn shrink_memory(&self) {
@@ -240,32 +347,37 @@ impl SyncDb {
 
     pub fn delete_subtree(&self, space_id: &str, prefix: &str) -> Result<()> {
         let guard = self.conn.lock().expect("db mutex poisoned");
-        let like_pattern = format!("{prefix}/%");
+        let (lo, hi) = subtree_bounds(prefix);
         guard.execute(
-            "DELETE FROM items WHERE space_id = ?1 AND (rel_path = ?2 OR rel_path LIKE ?3)",
-            params![space_id, prefix, like_pattern],
+            "DELETE FROM items WHERE space_id = ?1
+             AND (rel_path = ?2 OR (rel_path >= ?3 AND rel_path < ?4))",
+            params![space_id, prefix, lo, hi],
         )?;
         Ok(())
     }
 
     /// Atomically renames an item and all its descendants (`from_rel/...`) to `to_rel/...`.
     pub fn rename_subtree(&self, space_id: &str, from_rel: &str, to_rel: &str) -> Result<usize> {
+        if from_rel == to_rel {
+            return Ok(0);
+        }
         let mut guard = self.conn.lock().expect("db mutex poisoned");
         let tx = guard.transaction()?;
-        let to_like = format!("{to_rel}/%");
+        let (to_lo, to_hi) = subtree_bounds(to_rel);
         tx.execute(
-            "DELETE FROM items WHERE space_id = ?1 AND (rel_path = ?2 OR rel_path LIKE ?3)",
-            params![space_id, to_rel, to_like],
+            "DELETE FROM items WHERE space_id = ?1
+             AND (rel_path = ?2 OR (rel_path >= ?3 AND rel_path < ?4))",
+            params![space_id, to_rel, to_lo, to_hi],
         )?;
         let exact = tx.execute(
             "UPDATE items SET rel_path = ?3 WHERE space_id = ?1 AND rel_path = ?2",
             params![space_id, from_rel, to_rel],
         )?;
-        let from_like = format!("{from_rel}/%");
+        let (from_lo, from_hi) = subtree_bounds(from_rel);
         let children = tx.execute(
             "UPDATE items SET rel_path = ?3 || substr(rel_path, length(?2) + 1)
-             WHERE space_id = ?1 AND rel_path LIKE ?4",
-            params![space_id, from_rel, to_rel, from_like],
+             WHERE space_id = ?1 AND rel_path >= ?4 AND rel_path < ?5",
+            params![space_id, from_rel, to_rel, from_lo, from_hi],
         )?;
         tx.commit()?;
         Ok(exact + children)
@@ -358,6 +470,13 @@ impl SyncDb {
     }
 }
 
+/// Exact, case-sensitive key range of the descendants of `prefix` (`prefix/...`).
+/// `'0'` is the byte right after `'/'`, so `[prefix/, prefix0)` holds exactly the children,
+/// without the `_`/`%` wildcards and ASCII case folding of `LIKE`.
+fn subtree_bounds(prefix: &str) -> (String, String) {
+    (format!("{prefix}/"), format!("{prefix}0"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -424,5 +543,62 @@ mod tests {
         assert!(db.get_item("sp1", "new/a.txt").unwrap().is_some());
         assert!(db.get_item("sp1", "new/sub/b.txt").unwrap().is_some());
         assert!(db.get_item("sp1", "old_other/c.txt").unwrap().is_some());
+    }
+
+    fn seed(db: &SyncDb, paths: &[(&str, bool)]) {
+        for (rel, is_dir) in paths {
+            db.upsert_item(&SyncedItem {
+                space_id: "sp1".into(),
+                rel_path: (*rel).into(),
+                is_dir: *is_dir,
+                remote_id: format!("id-{rel}"),
+                etag: "e1".into(),
+                local_mtime: 10,
+                local_size: 1,
+                local_sha1: None,
+                sync_state: "synced".into(),
+            })
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn subtree_ops_treat_underscore_and_percent_literally() {
+        let db = SyncDb::open_in_memory().unwrap();
+        seed(
+            &db,
+            &[
+                ("2025_01", true),
+                ("2025_01/x.txt", false),
+                ("2025a01", true),
+                ("2025a01/keep.txt", false),
+                ("5000/keep.txt", false),
+            ],
+        );
+        db.delete_subtree("sp1", "2025_01").unwrap();
+        db.delete_subtree("sp1", "50%").unwrap();
+        let all = db.get_all_items("sp1").unwrap();
+        assert!(!all.contains_key("2025_01/x.txt"));
+        assert!(all.contains_key("2025a01/keep.txt"));
+        assert!(all.contains_key("5000/keep.txt"));
+    }
+
+    #[test]
+    fn case_only_rename_keeps_children() {
+        let db = SyncDb::open_in_memory().unwrap();
+        seed(&db, &[("Docs", true), ("Docs/a.txt", false), ("Docs/sub/b.txt", false)]);
+        assert_eq!(db.rename_subtree("sp1", "Docs", "docs").unwrap(), 3);
+        let all = db.get_all_items("sp1").unwrap();
+        let mut keys: Vec<_> = all.keys().cloned().collect();
+        keys.sort();
+        assert_eq!(keys, ["docs", "docs/a.txt", "docs/sub/b.txt"]);
+    }
+
+    #[test]
+    fn rename_onto_itself_is_a_noop() {
+        let db = SyncDb::open_in_memory().unwrap();
+        seed(&db, &[("a", true), ("a/b.txt", false)]);
+        assert_eq!(db.rename_subtree("sp1", "a", "a").unwrap(), 0);
+        assert_eq!(db.get_all_items("sp1").unwrap().len(), 2);
     }
 }

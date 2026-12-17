@@ -4,8 +4,25 @@ use crate::runtime::DaemonRuntime;
 
 /// Spawns a native system tray icon on a dedicated OS thread with instant wakeup,
 /// dynamic state icons/tooltips, left-click GUI launch, and a full French context menu.
+/// The tray thread; join it on exit so that the icon is removed (no ghost icon left in the
+/// notification area).
+pub type TrayHandle = Option<std::thread::JoinHandle<()>>;
+
+/// Waits (bounded) for the tray thread to remove its icon.
+pub fn join_tray(handle: TrayHandle) {
+    if let Some(h) = handle {
+        let t0 = std::time::Instant::now();
+        while !h.is_finished() && t0.elapsed() < std::time::Duration::from_secs(3) {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        if h.is_finished() {
+            let _ = h.join();
+        }
+    }
+}
+
 #[cfg(windows)]
-pub fn spawn_tray_thread(runtime: Arc<DaemonRuntime>) {
+pub fn spawn_tray_thread(runtime: Arc<DaemonRuntime>) -> TrayHandle {
     use std::sync::atomic::{AtomicU32, Ordering};
     use oc_core::engine::EngineState;
     use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
@@ -13,7 +30,7 @@ pub fn spawn_tray_thread(runtime: Arc<DaemonRuntime>) {
     use windows::Win32::Foundation::{LPARAM, WPARAM};
     use windows::Win32::System::Threading::GetCurrentThreadId;
     use windows::Win32::UI::WindowsAndMessaging::{
-        DispatchMessageW, GetMessageW, PostQuitMessage, PostThreadMessageW, TranslateMessage,
+        DispatchMessageW, GetMessageW, PostThreadMessageW, TranslateMessage,
         MSG, WM_APP,
     };
 
@@ -111,9 +128,10 @@ pub fn spawn_tray_thread(runtime: Arc<DaemonRuntime>) {
 
             let mut msg = MSG::default();
             let mut last_ui_spawn: Option<std::time::Instant> = None;
-            let mut last_tray_state: Option<(bool, EngineState, bool)> = None;
+            let mut last_tray_state: Option<(bool, EngineState, bool, bool)> = None;
+            let mut has_account = false;
 
-            loop {
+            'outer: loop {
                 while let Ok(ev) = tray_rx.try_recv() {
                     if let TrayIconEvent::Click {
                         button: MouseButton::Left,
@@ -156,25 +174,35 @@ pub fn spawn_tray_thread(runtime: Arc<DaemonRuntime>) {
                                 .spawn();
                         }
                     } else if ev.id == id_web {
-                        let cfg = runtime.config.blocking_read();
-                        if let Some(acc) = &cfg.account {
-                            let _ = std::process::Command::new("cmd")
-                                .args(["/C", "start", "", &acc.server_url])
-                                .spawn();
+                        let url = runtime.config.blocking_read().account.as_ref().map(|a| a.server_url.clone());
+                        if let Some(url) = url {
+                            if let Err(err) = oc_core::win_integration::open_url(&url) {
+                                tracing::warn!("cannot open {url}: {err}");
+                            }
                         }
                     } else if ev.id == id_quit {
                         runtime.app_cancel.cancel();
-                        unsafe { PostQuitMessage(0) };
-                        return;
+                        break 'outer;
                     }
                 }
 
                 // Refresh tooltip & icon ONLY when state actually changes (avoids GDI handle churn).
                 let snap = runtime.status_rx.borrow().clone();
-                let has_account = runtime.config.blocking_read().account.is_some();
-                let cur_state = (has_account, snap.state, snap.sse_connected);
+                // Never wait on a lock held by a configuration reload: keep the last value.
+                if let Ok(cfg) = runtime.config.try_read() {
+                    has_account = cfg.account.is_some();
+                }
+                // Pause may come from the UI or the CLI too: the menu label follows the engine.
+                let paused = runtime
+                    .engine
+                    .try_read()
+                    .ok()
+                    .and_then(|e| e.as_ref().map(|e| e.is_paused()))
+                    .unwrap_or(false);
+                let cur_state = (has_account, snap.state, snap.sse_connected, paused);
                 if last_tray_state != Some(cur_state) {
                     last_tray_state = Some(cur_state);
+                    item_pause.set_text(if paused { "Reprendre la synchronisation" } else { "Mettre en pause" });
                     let (icon, tip) = if !has_account {
                         (&icon_error, "OpenCloud RS — Non connecté")
                     } else {
@@ -206,8 +234,9 @@ pub fn spawn_tray_thread(runtime: Arc<DaemonRuntime>) {
                     }
                 }
             }
+            drop(tray); // Removes the icon now, before the process exits.
         })
-        .ok();
+        .ok()
 }
 
 #[cfg(windows)]
@@ -240,4 +269,6 @@ fn build_badge_icon(rgb: [u8; 3]) -> tray_icon::Icon {
 }
 
 #[cfg(not(windows))]
-pub fn spawn_tray_thread(_runtime: Arc<DaemonRuntime>) {}
+pub fn spawn_tray_thread(_runtime: Arc<DaemonRuntime>) -> TrayHandle {
+    None
+}

@@ -37,6 +37,12 @@ pub fn conflict_rel_path(rel_path: &str, host: &str, ts_utc: chrono::DateTime<ch
     }
 }
 
+/// True for a conflict copy made by this client (or a path inside one). Like the official
+/// client, conflict copies stay local: uploading them would spread them to every device.
+pub fn is_conflict_copy(rel_path: &str) -> bool {
+    rel_path.split('/').any(|seg| seg.contains(" (conflict "))
+}
+
 /// Preserves the local conflicting file by renaming it aside and recording it in SQLite.
 pub async fn preserve_local_conflict(
     db: &SyncDb,
@@ -49,10 +55,22 @@ pub async fn preserve_local_conflict(
     let host = std::env::var("COMPUTERNAME")
         .or_else(|_| std::env::var("HOSTNAME"))
         .unwrap_or_else(|_| "device".to_string());
-    let conflict_rel = conflict_rel_path(rel_path, &host, chrono::Utc::now());
+    let base_rel = conflict_rel_path(rel_path, &host, chrono::Utc::now());
+    let resolve = |rel: &str| root_dir.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
 
-    let src = root_dir.join(rel_path.replace('/', std::path::MAIN_SEPARATOR_STR));
-    let dst = root_dir.join(conflict_rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+    // Two conflicts on the same file within one second must not overwrite each other.
+    let mut conflict_rel = base_rel.clone();
+    let mut n = 2;
+    while tokio::fs::symlink_metadata(resolve(&conflict_rel)).await.is_ok() {
+        conflict_rel = match base_rel.rsplit_once(')') {
+            Some((head, tail)) => format!("{head} {n}){tail}"),
+            None => format!("{base_rel} {n}"),
+        };
+        n += 1;
+    }
+
+    let src = resolve(rel_path);
+    let dst = resolve(&conflict_rel);
 
     if src.exists() {
         if let Some(parent) = dst.parent() {
@@ -63,6 +81,9 @@ pub async fn preserve_local_conflict(
         tokio::fs::rename(&src, &dst).await?;
     }
 
+    // The original path no longer holds the local version: forget its baseline, so that an
+    // interrupted resolution can never be read later as "deleted locally" (-> remote delete).
+    db.delete_subtree(space_id, rel_path)?;
     db.record_conflict(space_id, rel_path, &conflict_rel, reason)?;
     Ok(dst)
 }
@@ -71,6 +92,23 @@ pub async fn preserve_local_conflict(
 mod tests {
     use super::*;
     use chrono::TimeZone;
+
+    #[tokio::test]
+    async fn conflict_copies_never_overwrite_each_other() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = SyncDb::open_in_memory().unwrap();
+        let echo = EchoSuppressor::default();
+        let mut copies = Vec::new();
+        for content in ["first", "second", "third"] {
+            std::fs::write(tmp.path().join("a.txt"), content).unwrap();
+            let dst = preserve_local_conflict(&db, &echo, "s", tmp.path(), "a.txt", "test").await.unwrap();
+            copies.push(dst);
+        }
+        let mut contents: Vec<String> = copies.iter().map(|p| std::fs::read_to_string(p).unwrap()).collect();
+        contents.sort();
+        assert_eq!(contents, ["first", "second", "third"]);
+        assert!(copies.iter().all(|p| is_conflict_copy(&p.file_name().unwrap().to_string_lossy())));
+    }
 
     #[test]
     fn builds_clean_conflict_name() {
