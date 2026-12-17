@@ -34,7 +34,7 @@ pub async fn upload_tus(
     if_match_etag: Option<&str>,
     chunk_size: u64,
 ) -> Result<Uploaded> {
-    let mut file = tokio::fs::File::open(local_path).await?;
+    let file = tokio::fs::File::open(local_path).await?;
     let total_len = file.metadata().await?.len();
 
     let (parent_rel, filename) = match rel_path.rsplit_once('/') {
@@ -89,36 +89,32 @@ pub async fn upload_tus(
     // OpenCloud refuses chunks above its `max_chunk_size` (10 MB by default).
     let chunk_cap = chunk_size.clamp(256 * 1024, MAX_CHUNK) as usize;
     let mut offset: u64 = 0;
-    let mut buf = vec![0u8; chunk_cap];
     let mut uploaded = Uploaded::default();
     let mut stalled = 0u32;
 
     while offset < total_len {
         let offset_before = offset;
-        file.seek(std::io::SeekFrom::Start(offset)).await?;
-        let mut read_total = 0;
-        while read_total < chunk_cap && (offset + read_total as u64) < total_len {
-            // Never past the announced length, even if the file grows meanwhile.
-            let room = ((total_len - offset) as usize).min(chunk_cap);
-            let n = file.read(&mut buf[read_total..room]).await?;
-            if n == 0 {
-                break;
-            }
-            read_total += n;
-        }
-        if read_total == 0 {
-            break;
-        }
+        // Never past the announced length, even if the file grows meanwhile.
+        let read_total = ((total_len - offset) as usize).min(chunk_cap);
 
         let mut retries = 0u32;
         loop {
+            // The chunk is streamed from the file (64 KB at a time), never held in memory:
+            // read again from disk if it has to be sent again.
+            let mut chunk_file = tokio::fs::File::open(local_path).await?;
+            chunk_file.seek(std::io::SeekFrom::Start(offset)).await?;
+            let body = reqwest::Body::wrap_stream(tokio_util::io::ReaderStream::with_capacity(
+                chunk_file.take(read_total as u64),
+                64 * 1024,
+            ));
             let patch_resp = crate::apply_data_transport(
                 http.patch(&upload_url)
                     .oc_auth(bearer_token)
                     .header("Tus-Resumable", "1.0.0")
                     .header("Content-Type", "application/offset+octet-stream")
                     .header("Upload-Offset", offset.to_string())
-                    .body(buf[..read_total].to_vec()),
+                    .header("Content-Length", read_total.to_string())
+                    .body(body),
                 &upload_url,
             )
             .send()

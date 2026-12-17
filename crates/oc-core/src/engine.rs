@@ -1496,6 +1496,28 @@ async fn execute_action_detached(
                     };
                     let remote_items = propfind(http, &token, &space.dav_url, &rel_path, 0).await?;
                     if let Some(remote_item) = remote_items.into_iter().next() {
+                        // The server already holds exactly this content (sent by an earlier run
+                        // stopped before it could record it, or by another device): no conflict,
+                        // only the baseline to update, as the official client does.
+                        let same = remote_item.size == size
+                            && remote_item.sha1.as_deref().is_some_and(|r| r.eq_ignore_ascii_case(&sha1));
+                        if same {
+                            let _ = backend
+                                .mark_in_sync(&space.local_path, &space.space_id, &remote_item.remote_id, &rel_path)
+                                .await;
+                            db.upsert_item(&SyncedItem {
+                                space_id: space.space_id.clone(),
+                                rel_path,
+                                is_dir: false,
+                                remote_id: remote_item.remote_id,
+                                etag: remote_item.etag,
+                                local_mtime: mtime,
+                                local_size: size,
+                                local_sha1: Some(sha1),
+                                sync_state: "synced".into(),
+                            })?;
+                            return Ok(());
+                        }
                         preserve_local_conflict(
                             db,
                             echo,

@@ -780,6 +780,37 @@ async fn test_read_only_local_file_is_updated_and_stays_read_only() {
 }
 
 #[tokio::test]
+async fn test_upload_already_on_server_is_not_a_conflict() {
+    // A previous run sent the new version and stopped before recording it: the server holds
+    // exactly the local content under a new ETag, the baseline still has the old one.
+    let (mock, url) = MockState::start().await;
+    mock.inner.lock().unwrap().put_file("doc.txt", b"v1".to_vec());
+    let tmp = tempfile::tempdir().unwrap();
+    let engine = make_engine(&url, tmp.path(), 10_000_000);
+    engine.sync_all_once(false).await.unwrap();
+
+    let local = tmp.path().join("doc.txt");
+    std::fs::write(&local, b"v2 deja envoyee").unwrap();
+    mock.inner.lock().unwrap().put_file("doc.txt", b"v2 deja envoyee".to_vec());
+    // Sent from the watcher (no remote scan before), the If-Match upload gets 412.
+    let space = engine.config.spaces[0].clone();
+    engine
+        .handle_local_events(&space, vec![oc_core::watcher::SettledEvent {
+            rel_path: "doc.txt".into(),
+            kind: oc_core::watcher::CoalescedKind::Upsert,
+        }])
+        .await
+        .unwrap();
+    engine.sync_all_once(false).await.unwrap();
+
+    let names: Vec<_> = std::fs::read_dir(tmp.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
+    assert_eq!(names.len(), 1, "no conflict copy for identical content: {names:?}");
+    assert_eq!(engine.subscribe_status().borrow().conflict_count, 0);
+    assert_eq!(std::fs::read(&local).unwrap(), b"v2 deja envoyee");
+    assert_eq!(engine.sync_all_once(false).await.unwrap()[0].actions_executed, 0);
+}
+
+#[tokio::test]
 async fn test_sse_push_latency_under_500ms() {
     let (mock, url) = MockState::start().await;
     let tmp = tempfile::tempdir().unwrap();
