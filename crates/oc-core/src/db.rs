@@ -427,6 +427,17 @@ impl SyncDb {
         Ok(())
     }
 
+    /// Number of synced files and their total size.
+    pub fn totals(&self) -> Result<(u64, u64)> {
+        let guard = self.conn.lock().expect("db mutex poisoned");
+        let (n, bytes): (i64, i64) = guard.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(local_size), 0) FROM items WHERE is_dir = 0",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        Ok((n.max(0) as u64, bytes.max(0) as u64))
+    }
+
     pub fn unresolved_conflict_count(&self) -> Result<usize> {
         let guard = self.conn.lock().expect("db mutex poisoned");
         let count: i64 = guard.query_row(

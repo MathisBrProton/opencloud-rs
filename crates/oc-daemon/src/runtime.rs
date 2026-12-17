@@ -39,6 +39,8 @@ pub struct DaemonRuntime {
     pub update_status: std::sync::Mutex<oc_core::ipc_types::UpdateStatus>,
     /// Wakes the updater for a check now.
     pub update_now: tokio::sync::Notify,
+    /// Signed-in user's name, asked once to the server: (server, name).
+    user_name: tokio::sync::Mutex<Option<(String, Option<String>)>>,
 }
 
 impl DaemonRuntime {
@@ -55,6 +57,27 @@ impl DaemonRuntime {
         let t = TokenManager::from_keyring(self.http.clone(), &wanted)?;
         *guard = Some(t.clone());
         Ok(t)
+    }
+
+    /// Name of the signed-in user on `server`, asked once per run (the window shows the
+    /// server alone if the server does not answer).
+    pub async fn user_name(&self, server: Option<String>) -> Option<String> {
+        let server = server?;
+        let mut cache = self.user_name.lock().await;
+        if let Some((s, name)) = cache.as_ref() {
+            if *s == server {
+                return name.clone();
+            }
+        }
+        let name = async {
+            let tm = self.token_manager(&server).await.ok()?;
+            let tok = tm.access_token().await.ok()?;
+            oc_protocol::graph::my_display_name(&self.http, &server, &tok).await.ok()
+        }
+        .await
+        .filter(|n| !n.trim().is_empty());
+        *cache = Some((server, name.clone()));
+        name
     }
 
     pub fn new(cfg: AppConfig, db: SyncDb) -> Result<Arc<Self>> {
@@ -77,6 +100,7 @@ impl DaemonRuntime {
             status_rx,
             update_status: Default::default(),
             update_now: tokio::sync::Notify::new(),
+            user_name: tokio::sync::Mutex::new(None),
         }))
     }
 

@@ -115,15 +115,6 @@ pub fn build_view(record: &ConflictRecord, root: &Path) -> ConflictView {
     }
 }
 
-pub fn human_size(n: u64) -> String {
-    match n {
-        n if n >= 1 << 30 => format!("{:.1} Go", n as f64 / (1u64 << 30) as f64),
-        n if n >= 1 << 20 => format!("{:.1} Mo", n as f64 / (1u64 << 20) as f64),
-        n if n >= 1 << 10 => format!("{:.1} Ko", n as f64 / 1024.0),
-        n => format!("{n} octets"),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

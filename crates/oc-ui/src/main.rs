@@ -2,6 +2,7 @@
 
 mod app;
 mod conflicts;
+mod kit;
 mod theme;
 
 use eframe::egui;
@@ -66,8 +67,8 @@ fn main() -> eframe::Result<()> {
     let icon = build_window_icon();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([920.0, 620.0])
-            .with_min_inner_size([760.0, 500.0])
+            .with_inner_size([1040.0, 700.0])
+            .with_min_inner_size([820.0, 560.0])
             .with_title("OpenCloud RS")
             .with_icon(icon),
         ..Default::default()

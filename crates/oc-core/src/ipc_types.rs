@@ -64,6 +64,14 @@ pub struct DaemonStatusReport {
     pub performance: PerformanceConfig,
     #[serde(default)]
     pub update: UpdateStatus,
+    /// Name of the signed-in user, once known.
+    #[serde(default)]
+    pub user_name: Option<String>,
+    /// Synced files and their total size.
+    #[serde(default)]
+    pub files: u64,
+    #[serde(default)]
+    pub bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

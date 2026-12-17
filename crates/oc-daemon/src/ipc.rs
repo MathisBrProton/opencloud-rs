@@ -101,6 +101,8 @@ async fn handle_request(rt: &Arc<DaemonRuntime>, req: IpcRequest) -> IpcResponse
                 None => (false, Vec::new()),
             };
             let conflicts = rt.db.list_unresolved_conflicts().unwrap_or_default();
+            let (files, bytes) = rt.db.totals().unwrap_or_default();
+            let user_name = rt.user_name(cfg.account.as_ref().map(|a| a.server_url.clone())).await;
             let report = DaemonStatusReport {
                 pid: std::process::id(),
                 rss_mb: current_process_rss_mb(),
@@ -113,6 +115,9 @@ async fn handle_request(rt: &Arc<DaemonRuntime>, req: IpcRequest) -> IpcResponse
                 conflicts,
                 performance: cfg.performance,
                 update: rt.update_status.lock().unwrap().clone(),
+                user_name,
+                files,
+                bytes,
             };
             IpcResponse::Status(Box::new(report))
         }

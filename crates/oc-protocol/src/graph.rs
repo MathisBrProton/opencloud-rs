@@ -95,6 +95,34 @@ pub async fn list_spaces(
     parse_drives_json(&base, &text)
 }
 
+/// Display name of the signed-in user (`/graph/v1.0/me`).
+pub async fn my_display_name(http: &reqwest::Client, server_url: &str, bearer_token: &str) -> Result<String> {
+    #[derive(Deserialize)]
+    struct Me {
+        #[serde(rename = "displayName", default)]
+        display_name: String,
+        #[serde(rename = "onPremisesSamAccountName", default)]
+        login: String,
+    }
+    let base = normalize_server_url(server_url)?;
+    let resp = http
+        .get(format!("{base}/graph/v1.0/me"))
+        .oc_auth(bearer_token)
+        .timeout(crate::CONTROL_TIMEOUT)
+        .send()
+        .await?;
+    let status = resp.status().as_u16();
+    if status == 401 {
+        return Err(ProtocolError::Unauthorized);
+    }
+    let text = resp.text().await?;
+    if !(200..300).contains(&status) {
+        return Err(ProtocolError::HttpStatus { status, body: text });
+    }
+    let me: Me = serde_json::from_str(&text)?;
+    Ok(if me.display_name.trim().is_empty() { me.login } else { me.display_name })
+}
+
 #[derive(Debug, Deserialize)]
 struct OcsShareEnvelope {
     ocs: OcsShareWrapper,
